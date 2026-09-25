@@ -16,6 +16,7 @@ import httpx
 import structlog
 
 from src.services.chat_adapter import BaseChatAdapter, ChannelEvent
+from src.services.poll_cursor import PollCursorStore
 from src.utils.tasks import fire_and_forget
 
 logger = structlog.get_logger(__name__)
@@ -30,6 +31,7 @@ class TelegramAdapter(BaseChatAdapter):
         self,
         bot_token: str,
         base_url: str = "https://api.telegram.org",
+        cursor_store: PollCursorStore | None = None,
     ) -> None:
         self._token = bot_token
         self._api_url = f"{base_url.rstrip('/')}/bot{bot_token}"
@@ -37,6 +39,7 @@ class TelegramAdapter(BaseChatAdapter):
         self._running = False
         self._listen_task: asyncio.Task | None = None
         self._last_update_id = 0
+        self._cursor_store = cursor_store
         self._bot_id = ""
         self._on_message: Callable[[ChannelEvent], Awaitable[None]] | None = None
 
@@ -70,6 +73,10 @@ class TelegramAdapter(BaseChatAdapter):
         """Connect to Telegram Bot API and start long polling for updates."""
         self._on_message = on_message
         self._running = True
+
+        if self._cursor_store is None:
+            self._cursor_store = PollCursorStore(self.name)
+        self._last_update_id = await self._cursor_store.load()
 
         # Fetch bot user info to verify token
         try:
@@ -122,6 +129,8 @@ class TelegramAdapter(BaseChatAdapter):
                 for update in updates:
                     self._last_update_id = max(self._last_update_id, update.get("update_id", 0))
                     await self._handle_update(update)
+                if updates and self._cursor_store is not None:
+                    await self._cursor_store.save(self._last_update_id)
 
             except asyncio.CancelledError:
                 break

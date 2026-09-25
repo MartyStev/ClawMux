@@ -59,8 +59,8 @@ Already-encrypted rows are skipped, so re-running is safe.
 
 Migrations run automatically on container start (`docker/entrypoint.sh`
 executes `alembic upgrade head` before uvicorn). For local runs execute them
-manually before starting the app. Current schema is at revision `002`
-(`user_channel` + `mapping_state`).
+manually before starting the app. Current schema is at revision `003`
+(`user_channel` + `mapping_state` + `poll_cursor`).
 
 ### Health check
 

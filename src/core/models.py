@@ -7,6 +7,7 @@ Tables:
   user_identity  — user identity for a specific provider
   user_instance  — active user binding to an instance (1:1)
   user_channel   — last known channel per provider identity (proactive delivery)
+  poll_cursor    — last consumed long-poll cursor per polling provider
   mapping_state  — global cache-version counter for cross-replica cache busting
 """
 
@@ -214,6 +215,26 @@ class UserChannel(Base):
     provider: Mapped[str] = mapped_column(String(32), primary_key=True)
     provider_user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     channel_id: Mapped[str] = mapped_column(String(128))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class PollCursor(Base):
+    """
+    Last consumed long-poll cursor for a polling provider (telegram, vk_teams).
+
+    Persisted so a restart does not re-request the provider's buffered
+    update backlog (Telegram keeps ~24h), which would re-deliver old
+    messages to OpenClaw with fresh idempotency keys.
+    """
+
+    __tablename__ = "poll_cursor"
+
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    cursor: Mapped[int] = mapped_column(BigInteger, server_default="0")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

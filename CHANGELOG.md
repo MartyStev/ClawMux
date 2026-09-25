@@ -16,6 +16,17 @@ All notable changes to ClawMux will be documented in this file.
   `PROVISIONING_ALLOWED_INSTANCE_HOSTS` setting (comma-separated, empty = any
   host) allowlists where device/gateway tokens are sent.
 
+### Fixed
+- **Polling cursors survive restarts**: the Telegram `getUpdates` offset and
+  VK Teams `lastEventId` are persisted to the new `poll_cursor` table
+  (migration `003`) and reloaded on adapter start. Previously a restart began
+  polling from zero, replaying up to 24h of already-delivered messages with
+  fresh idempotency keys. Saves are monotonic (a stale write can never rewind
+  the cursor) and DB failures degrade gracefully to in-memory cursors.
+- **VK Teams cursor no longer rewinds**: events may arrive out of order; the
+  adapter now advances `lastEventId` with a max() guard instead of taking the
+  id of the last processed event.
+
 ## [4.0.0] - 2026-09-25
 
 ### Added

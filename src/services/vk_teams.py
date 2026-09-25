@@ -15,6 +15,7 @@ import httpx
 import structlog
 
 from src.services.chat_adapter import BaseChatAdapter, ChannelEvent
+from src.services.poll_cursor import PollCursorStore
 from src.utils.tasks import fire_and_forget
 
 logger = structlog.get_logger(__name__)
@@ -29,6 +30,7 @@ class VkTeamsAdapter(BaseChatAdapter):
         self,
         bot_token: str,
         api_url: str = "https://myteam.mail.ru/bot/v1",
+        cursor_store: PollCursorStore | None = None,
     ) -> None:
         self._token = bot_token.strip()
         self._api_url = api_url.rstrip("/")
@@ -36,6 +38,7 @@ class VkTeamsAdapter(BaseChatAdapter):
         self._running = False
         self._listen_task: asyncio.Task | None = None
         self._last_event_id = 0
+        self._cursor_store = cursor_store
         self._bot_user_id = ""
         self._on_message: Callable[[ChannelEvent], Awaitable[None]] | None = None
 
@@ -54,6 +57,10 @@ class VkTeamsAdapter(BaseChatAdapter):
         """Connect to VK Teams API and start long polling for events."""
         self._on_message = on_message
         self._running = True
+
+        if self._cursor_store is None:
+            self._cursor_store = PollCursorStore(self.name)
+        self._last_event_id = await self._cursor_store.load()
 
         # Fetch bot user info to verify token (self/get)
         try:
@@ -113,9 +120,17 @@ class VkTeamsAdapter(BaseChatAdapter):
 
                 data = resp.json()
                 events = data.get("events", [])
+                advanced = False
                 for ev in events:
-                    self._last_event_id = ev.get("eventId", self._last_event_id)
+                    # eventId may arrive out of order — the cursor must never
+                    # move backwards, or the provider replays old events.
+                    ev_id = int(ev.get("eventId", self._last_event_id))
+                    if ev_id > self._last_event_id:
+                        self._last_event_id = ev_id
+                        advanced = True
                     await self._handle_event(ev)
+                if advanced and self._cursor_store is not None:
+                    await self._cursor_store.save(self._last_event_id)
 
             except asyncio.CancelledError:
                 break

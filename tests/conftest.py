@@ -32,5 +32,8 @@ def sqlite_db(monkeypatch):
     asyncio.run(_create())
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     monkeypatch.setattr(mapping_module, "async_session_factory", factory)
+    import src.services.poll_cursor as poll_cursor_module
+
+    monkeypatch.setattr(poll_cursor_module, "async_session_factory", factory)
     yield factory
     asyncio.run(engine.dispose())
