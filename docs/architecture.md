@@ -38,6 +38,9 @@ OpenClaw instances (one per user mapping)
   (also bustable via `POST /api/v1/mappings/reload`).
 - Persists the last known channel per identity (`remember_channel` / `get_channel`),
   so proactive delivery survives restarts and works across replicas.
+- Persists long-poll cursors per polling provider in `poll_cursor`
+  (Telegram offset, VK Teams lastEventId), so a restart does not re-request
+  the provider's buffered update backlog and re-deliver old messages.
 
 ### WSConnectionManager
 
@@ -50,8 +53,11 @@ OpenClaw instances (one per user mapping)
 
 ### FileManager
 
-- Proxies attachments and media between Mattermost and OpenClaw instances.
-- Downloads files from Mattermost and uploads them to OpenClaw when needed.
+- Proxies attachments and media between chat platforms and OpenClaw instances.
+- Downloads files from Mattermost (via the bot API) and from Microsoft Teams
+  (Bot Framework `downloadUrl` / connector attachment endpoints, with the
+  serviceUrl host allowlist) into the user's `workspace/downloads/` folder on
+  the shared volume; uploads them to Mattermost when replies carry media.
 
 ### Control-plane API
 

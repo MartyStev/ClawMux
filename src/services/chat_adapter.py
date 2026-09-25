@@ -25,6 +25,9 @@ class ChannelEvent:
     file_ids: list[str] = field(default_factory=list)
     provider: str = "mattermost"
     root_id: str = ""
+    # Structured attachment metadata (raw Bot Framework attachment dicts).
+    # Providers without rich attachment info leave this empty and use file_ids.
+    attachments: list[dict] = field(default_factory=list)
 
     def __repr__(self) -> str:
         return (

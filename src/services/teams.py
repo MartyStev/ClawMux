@@ -16,13 +16,56 @@ from typing import Any
 import httpx
 import structlog
 
+from src.core.config import settings
 from src.services.chat_adapter import BaseChatAdapter, ChannelEvent
+from src.services.file_manager import DownloadedFile, save_streamed_file
 
 logger = structlog.get_logger(__name__)
 
 # Bound for the conversation → serviceUrl map; long-lived bots see a steady
 # stream of new conversation ids, so evict least recently used entries.
 _MAX_SERVICE_URLS = 10000
+
+# Bot Framework contentTypes that carry a downloadable file reference.
+_FILE_CONTENT_TYPES = {"reference", "application/vnd.microsoft.teams.file.download.info"}
+
+
+def parse_incoming_attachments(activity: dict) -> list[dict]:
+    """
+    Extract downloadable file attachments from a raw Bot Framework activity.
+
+    Returns the original attachment dicts (id, name, contentType, content...)
+    for rich-cards-free file uploads. Images and files arrive as
+    contentType="reference" (personal chat) or
+    "application/vnd.microsoft.teams.file.download.info" (shared/channel),
+    both carrying content.downloadUrl. Rich cards and unknown payloads are
+    ignored — they have nothing to download.
+    """
+    result: list[dict] = []
+    for att in activity.get("attachments") or []:
+        if not isinstance(att, dict):
+            continue
+        content_type = str(att.get("contentType") or "")
+        if content_type.startswith("application/vnd.microsoft.card"):
+            continue
+        raw_content = att.get("content")
+        content = raw_content if isinstance(raw_content, dict) else {}
+        has_download = bool(content.get("downloadUrl") or att.get("contentUrl"))
+        if content_type in _FILE_CONTENT_TYPES or has_download:
+            result.append(att)
+    return result
+
+
+def _attachment_filename(att: dict, index: int) -> str:
+    """Best-effort human filename for an attachment, with a content-based extension."""
+    raw_content = att.get("content")
+    content = raw_content if isinstance(raw_content, dict) else {}
+    name = str(att.get("name") or content.get("uniqueId") or f"teams_file_{index + 1}")
+    if "." not in name.rsplit("/", 1)[-1]:
+        ext = str(content.get("fileType") or "").lstrip(".")
+        if ext:
+            name = f"{name}.{ext}"
+    return name
 
 
 class TeamsAdapter(BaseChatAdapter):
@@ -198,3 +241,128 @@ class TeamsAdapter(BaseChatAdapter):
 
     async def get_or_create_dm_channel(self, user_id: str) -> str:
         return user_id
+
+    # ── Inbound file downloads ─────────────────────────────────────────────
+
+    async def download_attachments(
+        self,
+        attachments: list[dict],
+        conversation_id: str,
+        uuid: str,
+    ) -> list[DownloadedFile]:
+        """
+        Download file attachments from a Teams activity into the user's
+        workspace/downloads/ folder on the shared volume.
+
+        Resolution order per attachment:
+          1. content.downloadUrl — personal uploads and channel files;
+             authenticated with the scoped content.accessToken when present,
+             otherwise with the bot token (activities are JWT-verified, so the
+             URL originates from Bot Framework, not the user).
+          2. Connector API — GET {serviceUrl}/v3/attachments/{attId} →
+             attachmentUrl / originalBaseUrl, else the binary views/original
+             endpoint; always against the whitelisted serviceUrl host with the
+             bot token.
+
+        Oversized or failed files are skipped; returns successfully saved files.
+        """
+        results: list[DownloadedFile] = []
+        for i, att in enumerate(attachments):
+            try:
+                downloaded = await self._download_one_attachment(att, conversation_id, uuid, i)
+                if downloaded:
+                    results.append(downloaded)
+            except httpx.HTTPError as e:
+                logger.warning("teams_attachment_error", error=str(e), index=i)
+        return results
+
+    async def _download_one_attachment(
+        self,
+        att: dict,
+        conversation_id: str,
+        uuid: str,
+        index: int,
+    ) -> DownloadedFile | None:
+        raw_content = att.get("content")
+        content = raw_content if isinstance(raw_content, dict) else {}
+        filename = _attachment_filename(att, index)
+        expected_size = _int_or_zero(content.get("fileSize") or att.get("size"))
+
+        if expected_size > settings.attachment_max_size_mb * 1024 * 1024:
+            # Skip before authenticating — the file can never be stored.
+            logger.warning(
+                "attachment_too_large",
+                filename=filename[:80],
+                size_mb=round(expected_size / (1024 * 1024), 1),
+                limit_mb=settings.attachment_max_size_mb,
+            )
+            return None
+
+        download_url = str(content.get("downloadUrl") or "")
+        if download_url.startswith("https://"):
+            token = str(content.get("accessToken") or "")
+            if token:
+                auth = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+            else:
+                auth = f"Bearer {await self._get_access_token()}"
+            return await save_streamed_file(
+                self._http_client,
+                download_url,
+                filename,
+                uuid,
+                headers={"Authorization": auth},
+                expected_size=expected_size,
+            )
+
+        att_id = str(att.get("id") or "")
+        if att_id and conversation_id:
+            return await self._download_via_connector(att_id, conversation_id, uuid, filename, expected_size)
+        logger.warning("teams_attachment_not_downloadable", name=filename[:80])
+        return None
+
+    async def _download_via_connector(
+        self,
+        att_id: str,
+        conversation_id: str,
+        uuid: str,
+        filename: str,
+        expected_size: int,
+    ) -> DownloadedFile | None:
+        """Fetch a stateful bot upload through the whitelisted connector serviceUrl.
+
+        GET {serviceUrl}/v3/attachments/{attId} returns AttachmentInfo — prefer
+        its attachmentUrl / originalBaseUrl/views/original; otherwise stream the
+        documented binary view endpoint directly.
+        """
+        token = await self._get_access_token()
+        headers = {"Authorization": f"Bearer {token}"}
+        service_url = self.get_service_url(conversation_id)
+        base = f"{service_url}/v3/attachments/{att_id}"
+
+        download_url = ""
+        try:
+            resp = await self._http_client.get(base, headers=headers)
+            if resp.status_code == 200:
+                info = resp.json()
+                data = info.get("attachment") if isinstance(info.get("attachment"), dict) else info
+                attachment_url = str(data.get("attachmentUrl") or "")
+                original_base = str(data.get("originalBaseUrl") or "")
+                if attachment_url.startswith("https://"):
+                    download_url = attachment_url
+                elif original_base.startswith("https://"):
+                    download_url = f"{original_base.rstrip('/')}/views/original"
+        except (httpx.HTTPError, ValueError) as e:
+            logger.debug("teams_attachment_info_error", attachment_id=att_id, error=str(e))
+
+        if not download_url:
+            download_url = f"{base}/views/original"
+        return await save_streamed_file(
+            self._http_client, download_url, filename, uuid, headers=headers, expected_size=expected_size
+        )
+
+
+def _int_or_zero(value: object) -> int:
+    try:
+        return max(int(str(value)), 0)
+    except ValueError:
+        return 0

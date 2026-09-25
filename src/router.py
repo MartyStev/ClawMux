@@ -238,21 +238,29 @@ class Router:
 
         # ── Route A: download attachments → shared volume ──────────────
         message_text = event.text
-        if event.file_ids and self.file_manager:
+        downloaded: list = []
+        adapter_download = getattr(adapter, "download_attachments", None)
+        if event.file_ids or event.attachments:
             uuid = extract_uuid_from_instance_url(info.instance_url)
             if uuid:
                 try:
-                    downloaded = await self.file_manager.download_attachments(event.file_ids, uuid)
-                    attachment_context = build_attachment_context(downloaded)
-                    if attachment_context:
-                        if not message_text.strip():
-                            message_text = "User attached file(s) without text." + attachment_context
-                        else:
-                            message_text = message_text + attachment_context
+                    if event.attachments and callable(adapter_download):
+                        # Provider-native attachments (e.g. Teams downloadUrl)
+                        downloaded = await adapter_download(event.attachments, event.channel_id, uuid)
+                    elif event.file_ids and self.file_manager:
+                        # Mattermost file ids fetched via the MM API client
+                        downloaded = await self.file_manager.download_attachments(event.file_ids, uuid)
                 except (OSError, httpx.HTTPError) as e:
                     log.warning("attachment_download_failed", error=str(e))
             else:
                 log.warning("attachment_uuid_not_found", instance_url=info.instance_url)
+        if downloaded:
+            attachment_context = build_attachment_context(downloaded)
+            if attachment_context:
+                if not message_text.strip():
+                    message_text = "User attached file(s) without text." + attachment_context
+                else:
+                    message_text = message_text + attachment_context
 
         # Select a random status phrase to show while generating
         thinking_phrases = [

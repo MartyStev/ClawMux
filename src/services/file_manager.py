@@ -132,6 +132,98 @@ def sanitize_filename(name: str, fallback: str) -> str:
     return clean
 
 
+async def save_streamed_file(
+    client: httpx.AsyncClient,
+    url: str,
+    filename: str,
+    uuid: str,
+    *,
+    headers: dict[str, str] | None = None,
+    expected_size: int = 0,
+) -> DownloadedFile | None:
+    """
+    Download a single file from an absolute URL into `<workspace_base>/<uuid>/workspace/downloads/`.
+
+    Shared by non-Mattermost adapters (e.g. Teams) that fetch attachments with
+    their own HTTP client. Applies the same guards as FileManager:
+    ATTACHMENT_MAX_SIZE_MB limit, filename sanitizing, collision suffix, 0666 mode.
+    Returns None when the file is missing, too large, or rejected.
+    """
+    max_bytes = settings.attachment_max_size_mb * 1024 * 1024
+    if expected_size > max_bytes:
+        log.warning(
+            "attachment_too_large",
+            filename=filename,
+            size_mb=round(expected_size / (1024 * 1024), 1),
+            limit_mb=settings.attachment_max_size_mb,
+        )
+        return None
+
+    host_dir = f"{settings.workspace_base_path}/{uuid}/workspace/downloads"
+    await asyncio.to_thread(os.makedirs, host_dir, exist_ok=True)
+
+    name = sanitize_filename(filename, fallback=f"file_{uuid[:8] or 'anon'}")
+    host_path = os.path.join(host_dir, name)
+    if await asyncio.to_thread(os.path.exists, host_path):
+        base, ext = os.path.splitext(name)
+        import uuid as _uuid
+
+        name = f"{base}_{_uuid.uuid4().hex[:6]}{ext}"
+        host_path = os.path.join(host_dir, name)
+
+    written = 0
+    content_type = "application/octet-stream"
+    try:
+        async with client.stream("GET", url, headers=headers or {}) as response:
+            response.raise_for_status()
+            content_type = response.headers.get("content-type", content_type)
+            async with aiofiles.open(host_path, "wb") as f:
+                async for chunk in response.aiter_bytes(chunk_size=65536):
+                    await f.write(chunk)
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise _StreamTooLarge(name)
+    except _StreamTooLarge:
+        await asyncio.to_thread(_unlink_quietly, host_path)
+        log.warning(
+            "attachment_too_large",
+            filename=name,
+            size_mb=round(written / (1024 * 1024), 1),
+            limit_mb=settings.attachment_max_size_mb,
+        )
+        return None
+    except httpx.HTTPError as e:
+        await asyncio.to_thread(_unlink_quietly, host_path)
+        log.warning("attachment_stream_download_error", url=url[:120], filename=name, error=str(e))
+        return None
+
+    try:
+        await asyncio.to_thread(os.chmod, host_path, 0o666)
+    except OSError as e:
+        log.warning("chmod_failed", error=str(e))
+
+    container_path = f"{settings.container_workspace_root}/downloads/{name}"
+    log.info("attachment_downloaded", filename=name, size_bytes=written, mime_type=content_type, host_path=host_path)
+    return DownloadedFile(
+        filename=name,
+        host_path=host_path,
+        container_path=container_path,
+        size_bytes=written,
+        mime_type=content_type,
+    )
+
+
+class _StreamTooLarge(Exception):
+    """Internal signal: streamed body exceeded ATTACHMENT_MAX_SIZE_MB."""
+
+
+def _unlink_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 # ── FileManager ────────────────────────────────────────────────────────────────
 
 

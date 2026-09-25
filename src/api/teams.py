@@ -11,7 +11,7 @@ import structlog
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from src.services.chat_adapter import ChannelEvent
-from src.services.teams import TeamsAdapter
+from src.services.teams import TeamsAdapter, parse_incoming_attachments
 from src.services.teams_auth import TeamsAuthError, is_allowed_service_url, verify_inbound_token
 from src.utils.tasks import fire_and_forget
 
@@ -78,9 +78,9 @@ async def teams_webhook_messages(request: Request) -> Response:
         msg_id=msg_id,
     )
 
-    # Check for attachments
-    attachments = activity.get("attachments", [])
-    file_ids = [str(a.get("name", i)) for i, a in enumerate(attachments)]
+    # Structured file attachments (downloadUrl / connector id), cards excluded.
+    attachments = parse_incoming_attachments(activity)
+    file_ids = [str(a.get("id") or a.get("name") or i) for i, a in enumerate(attachments)]
 
     event = ChannelEvent(
         provider="teams",
@@ -90,6 +90,7 @@ async def teams_webhook_messages(request: Request) -> Response:
         post_id=msg_id,
         file_ids=file_ids,
         root_id=reply_to_id,
+        attachments=attachments,
     )
 
     router_instance = getattr(request.app.state, "router", None)
