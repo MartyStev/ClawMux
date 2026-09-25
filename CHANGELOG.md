@@ -4,6 +4,16 @@ All notable changes to ClawMux will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Microsoft Teams file support, both directions.** Inbound: file/image
+  attachments are read from the activity (`downloadUrl`, or the connector
+  attachment endpoints against the allowlisted `serviceUrl`) and written to the
+  user's `workspace/downloads/`, reusing the Mattermost size/sanitize guards.
+  Outbound: `send_post_with_files` posts a `FileConsentCard` per file, and on
+  `fileConsent/invoke` acceptance uploads the bytes to the one-time OneDrive
+  `uploadUrl` and renders a `file.info` card — no more "attachment" text stubs.
+  Requires `"supportsFiles": true` in the Teams app manifest.
+
 ### Security
 - **Workspace path traversal closed**: `container_path_to_host()` now rejects
   any agent-controlled path (OpenClaw `mediaUrl(s)`) that normalizes outside

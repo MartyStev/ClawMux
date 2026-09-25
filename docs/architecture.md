@@ -58,6 +58,12 @@ OpenClaw instances (one per user mapping)
   (Bot Framework `downloadUrl` / connector attachment endpoints, with the
   serviceUrl host allowlist) into the user's `workspace/downloads/` folder on
   the shared volume; uploads them to Mattermost when replies carry media.
+- Teams outbound files use the file-consent flow: the bot posts a
+  `FileConsentCard` per file, the user's acceptance (`fileConsent/invoke`)
+  triggers a PUT of the bytes to the one-time OneDrive `uploadUrl`, and a
+  `file.info` card renders the file in the chat. Requires `"supportsFiles":
+  true` in the Teams app manifest; group/channel file delivery needs Graph
+  API access and is not implemented.
 
 ### Control-plane API
 

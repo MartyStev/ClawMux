@@ -84,13 +84,34 @@ class _Stub(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _read_body(self) -> bytes:
+        length = int(self.headers.get("content-length", 0))
+        return self.rfile.read(length) if length else b""
+
     def do_POST(self) -> None:  # noqa: N802
+        body = self._read_body()
         if self.path == "/token":
-            form = self.rfile.read(int(self.headers.get("content-length", 0))).decode()
-            assert "client_secret=stub-secret" in form and "grant_type=client_credentials" in form
+            assert "client_secret=stub-secret" in body.decode() and "grant_type=client_credentials" in body.decode()
             self._send(200, b'{"access_token":"stub-bot-token","expires_in":3600}', "application/json", want_auth=False)
+        elif "/v3/conversations/" in self.path and self.path.endswith("/activities"):
+            # Record posted activities; answer with an id like the connector does.
+            self.server.posted_activities.append(body)  # type: ignore[attr-defined]
+            idx = len(self.server.posted_activities)  # type: ignore[attr-defined]
+            self._send(200, f'{{"id":"act-{idx}"}}'.encode(), "application/json")
         else:
             self._send(404, b"{}", "application/json", want_auth=False)
+
+    def do_PUT(self) -> None:  # noqa: N802
+        if self.path == "/upload":
+            self.server.uploaded = {  # type: ignore[attr-defined]
+                "bytes": self._read_body(),
+                "range": self.headers.get("content-range", ""),
+                "ctype": self.headers.get("content-type", ""),
+                "auth": self.headers.get("authorization", ""),
+            }
+            self._send(201, b'{"id":"driveitem"}', "application/json", want_auth=False)
+        else:
+            self._send(404, b"", "application/json", want_auth=False)
 
     def do_GET(self) -> None:
         port = self.server.server_address[1]  # type: ignore[attr-defined]
@@ -110,13 +131,20 @@ def stub_server():
     with tempfile.TemporaryDirectory() as tmpdir:
         key_path, crt_path = _make_cert(tmpdir)
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Stub)
+        server.posted_activities = []  # type: ignore[attr-defined]
+        server.uploaded = {}  # type: ignore[attr-defined]
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(crt_path, key_path)
         server.socket = ctx.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         port = server.server_address[1]
-        yield SimpleNamespace(port=port, ca=crt_path, service_url=f"https://localhost:{port}/teams")
+        yield SimpleNamespace(
+            port=port,
+            ca=crt_path,
+            service_url=f"https://localhost:{port}/teams",
+            server=server,
+        )
         server.shutdown()
 
 
@@ -223,3 +251,52 @@ def test_e2e_webhook_registers_service_url_then_downloads(patched_settings, stub
     assert adapter.get_service_url("conv-e2e") == stub_server.service_url  # registered by webhook
     assert files[0].filename == "e2e_report.txt"
     assert Path(files[0].host_path).read_bytes() == FILE_BYTES
+
+
+def test_e2e_outbound_file_consent_flow(patched_settings, stub_server):
+    """Consent card → (user accepts) → PUT bytes to uploadUrl → file.info card, over real TLS."""
+    import json
+
+    src_file = patched_settings / "outbound_report.txt"
+    src_file.write_bytes(FILE_BYTES)
+    stub_server.server.posted_activities.clear()
+    stub_server.server.uploaded = {}
+
+    async def run():
+        adapter = _adapter(stub_server)
+        adapter.register_service_url("conv-out", stub_server.service_url)
+        card_id = await adapter.send_post_with_files("conv-out", "Ваш отчёт готов", [str(src_file)])
+        upload_id = next(iter(adapter._pending_uploads))
+        result = await adapter.handle_file_consent(
+            {
+                "type": "fileUpload",
+                "action": "accept",
+                "context": {"upload_id": upload_id},
+                "uploadInfo": {
+                    "contentUrl": "https://contoso.sharepoint.com/out/outbound_report.txt",
+                    "name": "outbound_report.txt",
+                    "uploadUrl": f"https://localhost:{stub_server.port}/upload",
+                    "uniqueId": "UID-OUT",
+                    "fileType": "txt",
+                },
+            },
+            "conv-out",
+        )
+        await adapter.stop()
+        return card_id, result
+
+    card_id, result = asyncio.run(run())
+
+    assert card_id == "act-1" and result == {"status": 200}
+    posted = [json.loads(b) for b in stub_server.server.posted_activities]
+    # 1st activity: FileConsentCard; 2nd: file.info card after successful upload
+    assert posted[0]["attachments"][0]["contentType"] == "application/vnd.microsoft.teams.card.file.consent"
+    assert posted[0]["text"] == "Ваш отчёт готов"
+    info = posted[1]["attachments"][0]
+    assert info["contentType"] == "application/vnd.microsoft.teams.card.file.info"
+    assert info["content"] == {"uniqueId": "UID-OUT", "fileType": "txt"}
+    # Upload really went over the wire with range header and no bot token
+    assert stub_server.server.uploaded["bytes"] == FILE_BYTES
+    assert stub_server.server.uploaded["range"] == f"bytes 0-{len(FILE_BYTES) - 1}/{len(FILE_BYTES)}"
+    assert stub_server.server.uploaded["ctype"] == "application/octet-stream"
+    assert stub_server.server.uploaded["auth"] == ""

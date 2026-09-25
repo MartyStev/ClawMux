@@ -8,9 +8,14 @@ Connects to Microsoft Bot Framework / Azure Bot Service REST API to:
 - Send typing activities
 """
 
+import asyncio
+import mimetypes
+import os
 import time
+import uuid as uuidlib
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -28,6 +33,26 @@ _MAX_SERVICE_URLS = 10000
 
 # Bot Framework contentTypes that carry a downloadable file reference.
 _FILE_CONTENT_TYPES = {"reference", "application/vnd.microsoft.teams.file.download.info"}
+
+# Teams file-consent contentTypes (outbound uploads, personal chat scope).
+_CONTENT_TYPE_FILE_CONSENT = "application/vnd.microsoft.teams.card.file.consent"
+_CONTENT_TYPE_FILE_INFO = "application/vnd.microsoft.teams.card.file.info"
+
+# Pending outbound uploads expire if the user never taps "Accept".
+_PENDING_UPLOAD_TTL_SEC = 3600
+_MAX_PENDING_UPLOADS = 1000
+
+
+@dataclass
+class _PendingUpload:
+    """A file waiting for the user to accept the Teams FileConsentCard."""
+
+    conversation_id: str
+    host_path: str
+    filename: str
+    text: str
+    root_id: str
+    created_at: float
 
 
 def parse_incoming_attachments(activity: dict) -> list[dict]:
@@ -87,6 +112,7 @@ class TeamsAdapter(BaseChatAdapter):
         self._token_expires_at = 0.0
         self._running = False
         self._service_urls: OrderedDict[str, str] = OrderedDict()  # conversation_id -> serviceUrl (LRU-bounded)
+        self._pending_uploads: dict[str, _PendingUpload] = {}  # upload_id -> file awaiting consent
         self._on_message: Callable[[ChannelEvent], Awaitable[None]] | None = None
 
     @property
@@ -167,29 +193,209 @@ class TeamsAdapter(BaseChatAdapter):
 
     async def send_reply(self, channel_id: str, message: str, root_id: str = "") -> str:
         """Send a reply activity to a Teams conversation."""
+        activity: dict[str, Any] = {
+            "type": "message",
+            "text": message,
+        }
+        if root_id:
+            activity["replyToId"] = root_id
+        return await self._post_activity(channel_id, activity)
+
+    async def send_post_with_files(
+        self,
+        channel_id: str,
+        message: str,
+        file_ids_or_paths: list[str],
+        root_id: str = "",
+    ) -> str:
+        """
+        Send a message with file attachments to Teams.
+
+        Teams only lets a bot deliver files into a personal chat through the
+        file-consent flow: we post a FileConsentCard per file, the user accepts,
+        Azure hands us a one-time uploadUrl, we PUT the bytes there and finally
+        post a file.info card so the file renders in the chat. Until consent is
+        granted nothing is uploaded, so the returned id identifies the card.
+        """
+        paths = [p for p in file_ids_or_paths if p]
+        if not paths:
+            return await self.send_reply(channel_id=channel_id, message=message, root_id=root_id)
+
+        last_id = ""
+        for idx, host_path in enumerate(paths):
+            last_id = await self._send_consent_card(
+                channel_id,
+                # Only the first card repeats the caption — avoids N copies.
+                message if idx == 0 else "",
+                host_path,
+                root_id,
+            )
+        return last_id
+
+    async def _send_consent_card(self, channel_id: str, message: str, host_path: str, root_id: str) -> str:
+        filename = os.path.basename(host_path) or "file"
+
+        if not await asyncio.to_thread(os.path.isfile, host_path):
+            logger.warning("teams_upload_file_not_found", host_path=host_path)
+            return await self.send_reply(channel_id, f"⚠️ File `{filename}` is no longer available.", root_id)
+
+        size = await asyncio.to_thread(os.path.getsize, host_path)
+        max_bytes = settings.attachment_max_size_mb * 1024 * 1024
+        if size > max_bytes:
+            logger.warning("teams_upload_too_large", host_path=host_path, size_mb=round(size / 1024 / 1024, 1))
+            return await self.send_reply(
+                channel_id,
+                f"⚠️ `{filename}` is {size / 1024 / 1024:.1f} MB — over the {settings.attachment_max_size_mb} MB limit.",
+                root_id,
+            )
+
+        upload_id = uuidlib.uuid4().hex
+        self._remember_upload(
+            upload_id,
+            _PendingUpload(
+                conversation_id=channel_id,
+                host_path=host_path,
+                filename=filename,
+                text=message,
+                root_id=root_id,
+                created_at=time.monotonic(),
+            ),
+        )
+
+        content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        activity: dict[str, Any] = {
+            "type": "message",
+            "attachments": [
+                {
+                    "contentType": _CONTENT_TYPE_FILE_CONSENT,
+                    "name": filename,
+                    "content": {
+                        "description": message or f"{filename} ({content_type})",
+                        "sizeInBytes": size,
+                        # Opaque round-trip payload — Teams echoes it back on accept.
+                        "acceptContext": {"upload_id": upload_id},
+                        "declineContext": {"upload_id": upload_id},
+                    },
+                }
+            ],
+        }
+        if message:
+            activity["text"] = message
+        if root_id:
+            activity["replyToId"] = root_id
+        return await self._post_activity(channel_id, activity)
+
+    async def _post_activity(self, channel_id: str, activity: dict[str, Any]) -> str:
+        """Send an arbitrary activity to the conversation; returns its id ("" on failure)."""
         try:
             token = await self._get_access_token()
             service_url = self.get_service_url(channel_id)
             url = f"{service_url}/v3/conversations/{channel_id}/activities"
-
-            activity: dict[str, Any] = {
-                "type": "message",
-                "text": message,
-            }
-            if root_id:
-                activity["replyToId"] = root_id
-
             headers = {
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
             }
             resp = await self._http_client.post(url, json=activity, headers=headers)
             resp.raise_for_status()
-            res_data = resp.json()
-            return str(res_data.get("id") or "")
+            return str(resp.json().get("id") or "")
         except Exception as e:
-            logger.error("teams_send_reply_error", error=str(e), conversation_id=channel_id)
+            logger.error("teams_post_activity_error", error=str(e), conversation_id=channel_id)
             return ""
+
+    def _remember_upload(self, upload_id: str, upload: _PendingUpload) -> None:
+        """Store a pending consent upload, pruning expired/overflow entries."""
+        now = time.monotonic()
+        for stale in [k for k, v in self._pending_uploads.items() if now - v.created_at > _PENDING_UPLOAD_TTL_SEC]:
+            self._pending_uploads.pop(stale, None)
+        self._pending_uploads[upload_id] = upload
+        while len(self._pending_uploads) > _MAX_PENDING_UPLOADS:
+            oldest = min(self._pending_uploads.items(), key=lambda kv: kv[1].created_at)[0]
+            self._pending_uploads.pop(oldest, None)
+
+    async def handle_file_consent(self, value: dict[str, Any], conversation_id: str) -> dict[str, Any]:
+        """
+        Handle a `fileConsent/invoke` activity from Teams (public entry point
+        for the webhook; runs after the user accepts or declines a card).
+
+        On accept: upload the pending file bytes to the one-time OneDrive
+        uploadUrl (HTTP PUT with Content-Range) and post a file.info card so
+        the file renders in the chat. On decline: drop the pending upload.
+        """
+        action = str(value.get("action") or "").lower()
+        raw_context = value.get("context")
+        context = raw_context if isinstance(raw_context, dict) else {}
+        upload_id = str(context.get("upload_id") or "")
+        upload = self._pending_uploads.pop(upload_id, None)
+
+        if action != "accept":
+            logger.info("teams_file_consent_declined", conversation_id=conversation_id, upload_id=upload_id)
+            if upload:
+                await self.send_reply(conversation_id, f"🚫 `{upload.filename}` was not sent.")
+            return {"status": 200}
+
+        if upload is None:
+            # Bot restarted or the card expired — nothing to upload any more.
+            logger.warning("teams_file_consent_unknown_upload", conversation_id=conversation_id, upload_id=upload_id)
+            await self.send_reply(conversation_id, "⚠️ That download request expired. Please ask me again.")
+            return {"status": 200}
+
+        raw_upload_info = value.get("uploadInfo")
+        upload_info = raw_upload_info if isinstance(raw_upload_info, dict) else {}
+        upload_url = str(upload_info.get("uploadUrl") or "")
+        if not upload_url.startswith("https://"):
+            logger.error("teams_upload_url_rejected", conversation_id=conversation_id, upload_url=upload_url[:120])
+            await self.send_reply(conversation_id, f"❌ Cannot upload `{upload.filename}`: unsafe upload URL.")
+            return {"status": 200}
+
+        try:
+            body = await asyncio.to_thread(self._read_file_bounded, upload.host_path)
+            resp = await self._http_client.put(
+                upload_url,
+                content=body,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": str(len(body)),
+                    "Content-Range": f"bytes 0-{len(body) - 1}/{len(body)}",
+                },
+            )
+            if resp.status_code not in (200, 201):
+                logger.warning("teams_upload_failed", status=resp.status_code, conversation_id=conversation_id)
+                await self.send_reply(conversation_id, f"❌ Upload of `{upload.filename}` failed. Please try again.")
+                return {"status": 200}
+        except (OSError, httpx.HTTPError) as e:
+            logger.error("teams_upload_error", error=str(e), conversation_id=conversation_id)
+            await self.send_reply(conversation_id, f"❌ Upload of `{upload.filename}` failed: {e}")
+            return {"status": 200}
+
+        activity: dict[str, Any] = {
+            "type": "message",
+            "text": upload.text or f"📎 {upload.filename}",
+            "attachments": [
+                {
+                    "contentType": _CONTENT_TYPE_FILE_INFO,
+                    "name": str(upload_info.get("name") or upload.filename),
+                    "contentUrl": str(upload_info.get("contentUrl") or ""),
+                    "content": {
+                        "uniqueId": str(upload_info.get("uniqueId") or ""),
+                        "fileType": str(upload_info.get("fileType") or ""),
+                    },
+                }
+            ],
+        }
+        if upload.root_id:
+            activity["replyToId"] = upload.root_id
+        await self._post_activity(upload.conversation_id, activity)
+        logger.info("teams_file_sent", conversation_id=conversation_id, filename=upload.filename[:80])
+        return {"status": 200}
+
+    @staticmethod
+    def _read_file_bounded(host_path: str) -> bytes:
+        """Read an outbound file, refusing anything over ATTACHMENT_MAX_SIZE_MB."""
+        max_bytes = settings.attachment_max_size_mb * 1024 * 1024
+        if os.path.getsize(host_path) > max_bytes:
+            raise OSError(f"file exceeds {settings.attachment_max_size_mb} MB limit")
+        with open(host_path, "rb") as fh:
+            return fh.read()
 
     async def update_reply(self, post_id: str, message: str, channel_id: str = "") -> None:
         """Update an existing activity for streaming text."""
@@ -224,20 +430,6 @@ class TeamsAdapter(BaseChatAdapter):
             await self._http_client.post(url, json=activity, headers=headers)
         except Exception:
             pass
-
-    async def send_post_with_files(
-        self,
-        channel_id: str,
-        message: str,
-        file_ids_or_paths: list[str],
-        root_id: str = "",
-    ) -> str:
-        """Send message with attachments to Teams."""
-        text = message
-        if file_ids_or_paths:
-            file_notes = "\n".join([f"📎 Attachment: {p}" for p in file_ids_or_paths])
-            text = f"{text}\n\n{file_notes}" if text else file_notes
-        return await self.send_reply(channel_id=channel_id, message=text, root_id=root_id)
 
     async def get_or_create_dm_channel(self, user_id: str) -> str:
         return user_id

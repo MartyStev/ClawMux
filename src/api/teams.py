@@ -9,6 +9,7 @@ and forwards them to the multi-channel Router.
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 
 from src.services.chat_adapter import ChannelEvent
 from src.services.teams import TeamsAdapter, parse_incoming_attachments
@@ -38,6 +39,22 @@ async def teams_webhook_messages(request: Request) -> Response:
         return Response(status_code=400)
 
     activity_type = activity.get("type")
+
+    # ── File consent: user accepted/declined an outbound upload request ──
+    if activity_type == "invoke" and activity.get("name") == "fileConsent/invoke":
+        registry = getattr(request.app.state, "registry", None)
+        adapter = registry.get("teams") if registry else None
+        conversation_id = str((activity.get("conversation") or {}).get("id") or "")
+        value = activity.get("value") if isinstance(activity.get("value"), dict) else {}
+        if isinstance(adapter, TeamsAdapter) and conversation_id:
+            # Upload to OneDrive can take seconds — answer the invoke with 200
+            # right away and finish the flow in the background.
+            fire_and_forget(
+                adapter.handle_file_consent(value, conversation_id),
+                name=f"teams-consent-{conversation_id[:16]}",
+            )
+        return JSONResponse(status_code=200, content={})
+
     if activity_type != "message":
         # Accept other activity types (ping, conversationUpdate) with 200 OK
         return Response(status_code=200)
