@@ -27,6 +27,11 @@ htmlcov/
 
 A_DOCS
 
+# Agent skills (installed locally via `npx skills`)
+.agents/
+.claude/
+skills-lock.json
+
 
 **/.DS_Store
 .DS_Store
