@@ -249,6 +249,15 @@ class Settings(BaseSettings):
         default="",
         description="Secret token for POST /api/v1/trigger (X-Api-Token header). Empty = endpoint disabled.",
     )
+    auth_max_failures: int = Field(
+        default=10,
+        description="Failed authentication attempts per client within the window before 429",
+    )
+    auth_failure_window_sec: int = Field(default=60, description="Sliding window for auth_max_failures")
+    max_request_body_bytes: int = Field(
+        default=1_048_576,
+        description="Reject request bodies larger than this (413) before parsing",
+    )
     mm_action_proxy_url: str = Field(
         default="http://tools-server:3000/mm/action",
         description=("Internal endpoint used by /api/v1/mm/action proxy for Mattermost interactive buttons."),

@@ -21,6 +21,7 @@ from fastapi import FastAPI
 from prometheus_client import make_asgi_app
 
 from src.api.bitrix import router as bitrix_router
+from src.api.body_limit import BodySizeLimitMiddleware
 from src.api.mapping import router as mapping_router
 from src.api.mm_action import router as mm_action_router
 from src.api.notify import router as notify_router
@@ -171,6 +172,8 @@ app = FastAPI(
     version="4.0.0",
     lifespan=lifespan,
 )
+
+app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_request_body_bytes)
 
 # Health endpoints
 app.include_router(health_router)

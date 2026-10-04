@@ -9,7 +9,7 @@ from src.utils.health import health_router, init_health
 
 
 def test_reload_mappings_requires_auth(monkeypatch):
-    monkeypatch.setattr("src.api.mapping.settings.api_token", "secret-token")
+    monkeypatch.setattr("src.core.config.settings.api_token", "secret-token")
 
     app = FastAPI()
     app.include_router(mapping_router)
@@ -17,7 +17,7 @@ def test_reload_mappings_requires_auth(monkeypatch):
 
     # Missing token
     resp = client.post("/api/v1/mappings/reload")
-    assert resp.status_code == 422
+    assert resp.status_code == 401
 
     # Wrong token
     resp = client.post("/api/v1/mappings/reload", headers={"x-api-token": "wrong-token"})
@@ -25,7 +25,7 @@ def test_reload_mappings_requires_auth(monkeypatch):
 
 
 def test_reload_mappings_success(monkeypatch):
-    monkeypatch.setattr("src.api.mapping.settings.api_token", "secret-token")
+    monkeypatch.setattr("src.core.config.settings.api_token", "secret-token")
 
     app = FastAPI()
     app.include_router(mapping_router)
