@@ -15,6 +15,8 @@ replica — cache invalidation no longer depends on the writing process.
 """
 
 import time
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -89,8 +91,10 @@ class MappingStorage:
     """Reads user → instance mapping from PostgreSQL (3NF schema)."""
 
     def __init__(self) -> None:
-        self._identity_cache: dict[tuple[str, str], _CacheValue] = {}
-        self._external_id_cache: dict[tuple[str, str], _CacheValue] = {}
+        self._identity_cache: OrderedDict[tuple[str, str], _CacheValue] = OrderedDict()
+        self._external_id_cache: OrderedDict[tuple[str, str], _CacheValue] = OrderedDict()
+        self._clock: Callable[[], float] = time.monotonic
+        self._version_state: tuple[int, float] | None = None  # (version, read at)
 
     @staticmethod
     def _validate_provider(provider: str) -> str:
@@ -134,7 +138,18 @@ class MappingStorage:
             version = await session.scalar(select(MappingState.version).where(MappingState.id == 1))
         return int(version)
 
-    def _cache_get(self, cache: dict, key: tuple, version: int) -> object | None:
+    async def _version(self) -> int:
+        """Global mapping version, re-read from the DB at most every MAPPING_VERSION_TTL_SEC."""
+        ttl = settings.mapping_version_ttl_sec
+        state = self._version_state
+        if state is not None and ttl > 0 and self._clock() - state[1] < ttl:
+            return state[0]
+        async with async_session_factory() as session:
+            version = await self._cache_version(session)
+        self._version_state = (version, self._clock())
+        return version
+
+    def _cache_get(self, cache: OrderedDict, key: tuple, version: int) -> object | None:
         entry = cache.get(key)
         if entry is None:
             return None
@@ -142,12 +157,14 @@ class MappingStorage:
         if time.monotonic() > expires_at or cached_version != version:
             cache.pop(key, None)
             return None
+        cache.move_to_end(key)
         return value
 
-    def _cache_put(self, cache: dict, key: tuple, version: int, value: object) -> None:
-        if len(cache) >= _MAX_CACHE_ENTRIES:
-            cache.clear()
+    def _cache_put(self, cache: OrderedDict, key: tuple, version: int, value: object) -> None:
         cache[key] = (version, time.monotonic() + settings.mapping_cache_ttl_sec, value)
+        cache.move_to_end(key)
+        while len(cache) > _MAX_CACHE_ENTRIES:
+            cache.popitem(last=False)
 
     async def _bump_version(self, session) -> None:
         """Atomically increment the global cache version inside the caller's transaction."""
@@ -174,17 +191,16 @@ class MappingStorage:
         """
         provider = self._validate_provider(provider)
         key = (provider, provider_user_id)
-        async with async_session_factory() as session:
-            version = await self._cache_version(session)
-            cached = self._cache_get(self._identity_cache, key, version)
-            if cached is not None:
-                return cached  # type: ignore[return-value]
+        version = await self._version()
+        cached = self._cache_get(self._identity_cache, key, version)
+        if cached is not None:
+            return cached  # type: ignore[return-value]
 
+        async with async_session_factory() as session:
             stmt = (
                 select(Instance)
                 .join(UserInstance, UserInstance.instance_uuid == Instance.instance_uuid)
-                .join(AppUser, AppUser.id == UserInstance.user_id)
-                .join(UserIdentity, UserIdentity.user_id == AppUser.id)
+                .join(UserIdentity, UserIdentity.user_id == UserInstance.user_id)
                 .where(UserIdentity.provider == provider)
                 .where(UserIdentity.provider_user_id == provider_user_id)
             )
@@ -230,14 +246,14 @@ class MappingStorage:
         """
         provider = self._validate_provider(provider)
         key = (external_user_id, provider)
-        async with async_session_factory() as session:
-            version = await self._cache_version(session)
-            cached = self._cache_get(self._external_id_cache, key, version)
-            if cached is not None:
-                return cached  # type: ignore[return-value]
+        version = await self._version()
+        cached = self._cache_get(self._external_id_cache, key, version)
+        if cached is not None:
+            return cached  # type: ignore[return-value]
 
+        async with async_session_factory() as session:
             stmt = (
-                select(AppUser, UserIdentity.provider_user_id, Instance)
+                select(AppUser.id, UserIdentity.provider_user_id, Instance)
                 .join(UserIdentity, UserIdentity.user_id == AppUser.id)
                 .join(UserInstance, UserInstance.user_id == AppUser.id)
                 .join(Instance, Instance.instance_uuid == UserInstance.instance_uuid)
@@ -255,13 +271,13 @@ class MappingStorage:
                 )
                 raise InstanceNotFoundError(f"{provider}:{external_user_id}")
 
-            user, provider_user_id, instance = row
+            app_user_id, provider_user_id, instance = row
 
             logger.debug(
                 "instance_resolved_by_external_id",
                 external_user_id=external_user_id,
                 provider=provider,
-                app_user_id=user.id,
+                app_user_id=app_user_id,
                 provider_user_id=provider_user_id,
                 instance_url=instance.instance_url,
             )
@@ -301,8 +317,8 @@ class MappingStorage:
         Re-read the global version and drop entries produced by an older one.
         Used by POST /api/v1/mappings/reload after external DB edits.
         """
-        async with async_session_factory() as session:
-            version = await self._cache_version(session)
+        self._version_state = None
+        version = await self._version()
         for cache in (self._identity_cache, self._external_id_cache):
             for key in [k for k, (v, _, _) in cache.items() if v != version]:
                 cache.pop(key, None)
@@ -461,7 +477,8 @@ class MappingStorage:
                 raise MappingConflictError(f"binding {app_user_id} conflicts with an existing mapping") from e
 
         # Our own cached entries are now stale by definition; other replicas
-        # detect the version mismatch on their next read.
+        # detect the version mismatch within MAPPING_VERSION_TTL_SEC.
+        self._version_state = None
         self.invalidate_cache()
         logger.info(
             "user_instance_bound_successfully",

@@ -109,8 +109,9 @@ def test_get_or_create_channel_falls_back_to_dm_and_persists(sqlite_db):
 # ── mapping_state versioned cache ───────────────────────────────────
 
 
-def test_rebind_bumps_version_and_evicts_other_replica_cache(sqlite_db):
+def test_rebind_bumps_version_and_evicts_other_replica_cache(sqlite_db, monkeypatch):
     """s1 and s2 simulate two ClawMux replicas sharing one database."""
+    monkeypatch.setattr(settings, "mapping_version_ttl_sec", 0.0)  # immediate cross-replica visibility
     s1 = MappingStorage()
     s2 = MappingStorage()
 

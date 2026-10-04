@@ -172,6 +172,14 @@ class Settings(BaseSettings):
         default=300,
         description="Timeout for waiting on a chat.final response from OpenClaw (seconds)",
     )
+    mapping_version_ttl_sec: float = Field(
+        default=1.0,
+        description=(
+            "How long a replica trusts its last read of mapping_state.version before re-reading it. "
+            "A mapping change made by ANOTHER replica is visible after at most this long; changes made "
+            "by this process and POST /mappings/reload apply immediately. 0 = check on every lookup."
+        ),
+    )
     mapping_cache_ttl_sec: int = Field(
         default=300,
         description=(
