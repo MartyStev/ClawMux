@@ -9,9 +9,10 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from logging.config import fileConfig
 
-from alembic import context
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from alembic import context
 from src.core.models import Base
 
 # Alembic Config object
@@ -42,10 +43,26 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+# Arbitrary constant shared by every replica: only one of them migrates at a time. Without it,
+# replicas started together (the entrypoint runs `alembic upgrade head`) race on CREATE TABLE
+# and the losers crash.
+MIGRATION_LOCK_ID = 727274
+
+
 def do_run_migrations(connection):
-    context.configure(connection=connection, target_metadata=target_metadata)
-    with context.begin_transaction():
-        context.run_migrations()
+    postgres = connection.dialect.name == "postgresql"
+    if postgres:
+        connection.execute(text("SELECT pg_advisory_lock(:id)"), {"id": MIGRATION_LOCK_ID})
+        connection.commit()
+    try:
+        context.configure(connection=connection, target_metadata=target_metadata)
+        with context.begin_transaction():
+            context.run_migrations()
+    finally:
+        if postgres:
+            connection.rollback()  # a failed migration leaves the transaction aborted
+            connection.execute(text("SELECT pg_advisory_unlock(:id)"), {"id": MIGRATION_LOCK_ID})
+            connection.commit()
 
 
 async def run_async_migrations() -> None:

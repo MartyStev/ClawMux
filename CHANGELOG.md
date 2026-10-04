@@ -55,6 +55,11 @@ All notable changes to ClawMux will be documented in this file.
 - The database pool is configurable (`DB_POOL_*`) with connect, command,
   statement and idle-in-transaction timeouts and a PgBouncer mode, and
   `MAX_CONCURRENT_MESSAGES` bounds concurrently processed messages.
+- Replicas starting together no longer race on migrations: `alembic upgrade head`
+  takes a Postgres advisory lock (previously 3 of 4 concurrent runs crashed).
+- The 230-line message handler was split into focused router methods, and the
+  "thinking" placeholder is replaced instead of left behind after an empty
+  answer or an error.
 
 ### Changed (action required when upgrading)
 - A missing `X-Api-Token` now returns **401** (was 422).

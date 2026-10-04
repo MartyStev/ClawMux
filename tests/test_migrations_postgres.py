@@ -6,6 +6,9 @@ Skipped unless TEST_POSTGRES_URL points at a throwaway database, e.g.
 """
 
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from alembic.config import Config
@@ -32,4 +35,25 @@ def test_upgrade_matches_models_and_is_reversible(alembic_cfg):
 
     command.downgrade(alembic_cfg, "003")
     command.upgrade(alembic_cfg, "head")
+    command.check(alembic_cfg)
+
+
+def test_replicas_migrating_at_the_same_time_do_not_race(alembic_cfg):
+    # Separate processes, like replicas starting together (alembic's `context` is not thread-safe).
+    root = Path(__file__).resolve().parent.parent
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-m", "alembic", "upgrade", "head"],
+            cwd=root,
+            env=os.environ.copy(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        for _ in range(4)
+    ]
+    outputs = [(p.communicate(timeout=120)[0], p.returncode) for p in procs]
+
+    failed = [out for out, code in outputs if code != 0]
+    assert not failed, failed[0][-1500:]
     command.check(alembic_cfg)
