@@ -260,6 +260,7 @@ class Router:
 
         streamer = StreamUpdater(adapter, placeholder_id, channel_id=event.channel_id) if placeholder_id else None
         _t_start = time.monotonic()
+        answered = False
 
         try:
             log.info("routing_message", session_key=f"{event.provider}:chan:{event.channel_id}")
@@ -273,20 +274,26 @@ class Router:
 
             if response:
                 files = await self._outbound_files(event, info, media_paths)
+                answered = True  # from here on the placeholder may already hold the answer
                 await self._deliver_response(adapter, event, root_id, placeholder_id, response, files, log)
                 messages_total.labels(status="success").inc()
             else:
                 log.warning("empty_response_from_openclaw")
                 messages_total.labels(status="empty").inc()
+                await self._finish_placeholder(
+                    adapter, event, root_id, placeholder_id, "⚠️ No response was generated. Please try again."
+                )
 
         except Exception as e:
             log.error("routing_error", error=str(e))
             messages_total.labels(status="error").inc()
             ws_errors_total.labels(error_type="routing_error").inc()
-            await adapter.send_reply(
-                event.channel_id,
+            await self._finish_placeholder(
+                adapter,
+                event,
+                root_id,
+                "" if answered else placeholder_id,
                 "❌ An error occurred while processing the request. Please try again later.",
-                root_id=root_id,
             )
         finally:
             typing_task.cancel()
@@ -299,6 +306,18 @@ class Router:
             await adapter.update_reply(post_id, text)
         else:
             await adapter.update_reply(post_id, text, channel_id=event.channel_id)
+
+    async def _finish_placeholder(
+        self, adapter: Any, event: ChannelEvent, root_id: str, placeholder_id: str, text: str
+    ) -> None:
+        """Turn the 'thinking' placeholder into a final message, or post one when it cannot be edited."""
+        if placeholder_id:
+            try:
+                await self._edit_reply(adapter, event, placeholder_id, text)
+                return
+            except Exception as e:
+                logger.warning("placeholder_edit_failed", error=str(e), channel_id=event.channel_id)
+        await adapter.send_reply(event.channel_id, text, root_id=root_id)
 
     async def _resolve_instance(
         self, event: ChannelEvent, adapter: Any, identity_key: str, root_id: str, log: Any
