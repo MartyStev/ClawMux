@@ -17,13 +17,41 @@ from sqlalchemy.ext.asyncio import (
 
 from src.core.config import settings
 
-engine: AsyncEngine = create_async_engine(
-    settings.database_url,
-    echo=False,
-    pool_size=5,
-    max_overflow=10,
-    pool_pre_ping=True,
-)
+
+def engine_options(url: str) -> dict[str, Any]:
+    """create_async_engine() keyword arguments derived from the DB_* settings."""
+    options: dict[str, Any] = {"echo": False}
+    if url.startswith("sqlite"):
+        return options  # test databases: no pool sizing, no asyncpg arguments
+
+    options.update(
+        pool_size=settings.db_pool_size,
+        max_overflow=settings.db_max_overflow,
+        pool_timeout=settings.db_pool_timeout_sec,
+        pool_recycle=settings.db_pool_recycle_sec,
+        pool_pre_ping=settings.db_pool_pre_ping,
+    )
+    if url.startswith("postgresql+asyncpg"):
+        server_settings = {"application_name": "clawmux"}
+        if settings.db_statement_timeout_ms > 0:
+            server_settings["statement_timeout"] = str(settings.db_statement_timeout_ms)
+        if settings.db_idle_in_transaction_timeout_ms > 0:
+            server_settings["idle_in_transaction_session_timeout"] = str(settings.db_idle_in_transaction_timeout_ms)
+        connect_args: dict[str, Any] = {
+            "timeout": settings.db_connect_timeout_sec,
+            "server_settings": server_settings,
+        }
+        if settings.db_command_timeout_sec > 0:
+            connect_args["command_timeout"] = settings.db_command_timeout_sec
+        if settings.db_pgbouncer:
+            # PgBouncer in transaction mode cannot serve prepared statements
+            connect_args["statement_cache_size"] = 0
+            connect_args["prepared_statement_cache_size"] = 0
+        options["connect_args"] = connect_args
+    return options
+
+
+engine: AsyncEngine = create_async_engine(settings.database_url, **engine_options(settings.database_url))
 
 async_session_factory = async_sessionmaker(
     engine,

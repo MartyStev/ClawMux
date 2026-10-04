@@ -13,6 +13,8 @@ the user has not sent a message recently.
 import asyncio
 import random
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
@@ -109,6 +111,8 @@ class Router:
         self.file_manager = FileManager(http_client=mm_http) if mm_http else None
 
         self.provisioner = InstanceProvisioner(mapping=self.mapping)
+        limit = settings.max_concurrent_messages
+        self._inflight: asyncio.Semaphore | None = asyncio.Semaphore(limit) if limit > 0 else None
         # Fast-path cache for last known channel per identity key — the source
         # of truth is the user_channel table (survives restarts, shared across
         # replicas), this dict only avoids a DB read on the proactive path.
@@ -171,7 +175,22 @@ class Router:
             await self.ws_manager.close_connection(identity_key)
         return fresh
 
+    @asynccontextmanager
+    async def _capacity(self) -> AsyncIterator[None]:
+        """Bound concurrently processed messages (MAX_CONCURRENT_MESSAGES); extras wait their turn."""
+        if self._inflight is None:
+            yield
+            return
+        if self._inflight.locked():
+            logger.warning("message_waiting_for_capacity", limit=settings.max_concurrent_messages)
+        async with self._inflight:
+            yield
+
     async def handle_event(self, event: ChannelEvent) -> None:
+        async with self._capacity():
+            await self._process_event(event)
+
+    async def _process_event(self, event: ChannelEvent) -> None:
         """
         Process an incoming chat message from any supported provider.
 
@@ -548,6 +567,17 @@ class Router:
         text: str,
         session_key: str | None = None,
         provider: str = DEFAULT_PROVIDER,
+    ) -> None:
+        async with self._capacity():
+            await self._process_trigger(user_id, info, text, session_key, provider)
+
+    async def _process_trigger(
+        self,
+        user_id: str,
+        info: InstanceInfo,
+        text: str,
+        session_key: str | None,
+        provider: str,
     ) -> None:
         """
         Handle a message triggered by the Control-Plane API.

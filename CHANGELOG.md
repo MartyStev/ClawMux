@@ -46,6 +46,16 @@ All notable changes to ClawMux will be documented in this file.
   requires `POSTGRES_PASSWORD` and `MM_ADMIN_PASSWORD`; `ATTACHMENT_FILE_MODE`
   makes the permissions of downloaded files configurable.
 
+### Performance
+- Instance lookups no longer read `mapping_state.version` from the database on
+  every call: it is cached for `MAPPING_VERSION_TTL_SEC` (default 1 s) and the
+  in-process caches evict least-recently-used entries instead of clearing.
+- The last chat channel is written once per change with a single atomic upsert
+  (it was an UPDATE, and a racy INSERT on first use, for every inbound message).
+- The database pool is configurable (`DB_POOL_*`) with connect, command,
+  statement and idle-in-transaction timeouts and a PgBouncer mode, and
+  `MAX_CONCURRENT_MESSAGES` bounds concurrently processed messages.
+
 ### Changed (action required when upgrading)
 - A missing `X-Api-Token` now returns **401** (was 422).
 - `/metrics` and `/health/detail` return **401** without the API token. Add
@@ -53,6 +63,9 @@ All notable changes to ClawMux will be documented in this file.
   set `OBSERVABILITY_PUBLIC=true` on a network you trust.
 - Run the container with a uid that can write the `/configs` volume
   (`CLAWMUX_UID`/`CLAWMUX_GID`); the dev compose keeps root by default.
+- A mapping change made by another replica is now seen within
+  `MAPPING_VERSION_TTL_SEC` (1 s) instead of on the very next lookup; set it to `0`
+  for the old behaviour.
 - Migration `004` tightens the schema (NOT NULL timestamps, CHECK constraints,
   `ON DELETE RESTRICT` on `user_instance.instance_uuid`); run `alembic upgrade head`.
 

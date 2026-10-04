@@ -92,3 +92,10 @@ This runs the service directly in Python using the same configuration from `.env
 - Store secrets in a secure vault or environment management system.
 - Configure logging and metrics collection to monitor OpenClaw WS activity.
 - Use GitHub Actions or another CI/CD pipeline to validate changes before deploy.
+
+## Capacity and tuning
+
+- **Database connections.** Each process keeps `DB_POOL_SIZE` connections and may open `DB_MAX_OVERFLOW` more under load. Keep `replicas x (DB_POOL_SIZE + DB_MAX_OVERFLOW)` below Postgres `max_connections`; behind PgBouncer in transaction mode set `DB_PGBOUNCER=true`.
+- **Timeouts.** `DB_STATEMENT_TIMEOUT_MS` and `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` are applied as server-side settings on every session, so a stuck query or an abandoned transaction cannot hold a pooled connection indefinitely.
+- **Backpressure.** `MAX_CONCURRENT_MESSAGES` bounds how many messages are processed at once; a burst beyond it waits (the log shows `message_waiting_for_capacity`) instead of exhausting the pool and the OpenClaw sockets.
+- **Multiple replicas.** A mapping change made by one replica reaches the others within `MAPPING_VERSION_TTL_SEC` (default 1 s). Changes made through the same replica, and `POST /api/v1/mappings/reload`, apply immediately.

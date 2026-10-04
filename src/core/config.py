@@ -230,6 +230,43 @@ class Settings(BaseSettings):
         description="Path to default workspace template directory containing AGENTS.md, openclaw.json, subagents, and mcp configs.",
     )
 
+    # ── Database pool ─────────────────────────────────────────────
+    db_pool_size: int = Field(default=5, description="Connections kept open per process")
+    db_max_overflow: int = Field(
+        default=10,
+        description=(
+            "Extra connections allowed under load. Budget replicas x (DB_POOL_SIZE + DB_MAX_OVERFLOW) "
+            "against Postgres max_connections."
+        ),
+    )
+    db_pool_timeout_sec: float = Field(default=30.0, description="Wait for a free pooled connection before failing")
+    db_pool_recycle_sec: int = Field(
+        default=1800,
+        description="Recycle connections older than this (proxies and firewalls drop idle ones)",
+    )
+    db_pool_pre_ping: bool = Field(default=True, description="Test a connection on checkout (one cheap round trip)")
+    db_connect_timeout_sec: float = Field(default=10.0, description="asyncpg connect timeout")
+    db_command_timeout_sec: float = Field(default=30.0, description="asyncpg per-command timeout (0 = none)")
+    db_statement_timeout_ms: int = Field(
+        default=15000,
+        description="Server-side statement_timeout for router sessions (0 = none)",
+    )
+    db_idle_in_transaction_timeout_ms: int = Field(
+        default=30000,
+        description="Server-side idle_in_transaction_session_timeout (0 = none)",
+    )
+    db_pgbouncer: bool = Field(
+        default=False,
+        description="Set true behind PgBouncer in transaction mode: disables asyncpg prepared statement caches",
+    )
+    max_concurrent_messages: int = Field(
+        default=200,
+        description=(
+            "Messages processed at the same time (chat events and control-plane triggers). Extra ones "
+            "wait instead of piling up on the DB pool and the OpenClaw sockets. 0 = unlimited."
+        ),
+    )
+
     # ── Auto-Provisioning ─────────────────────────────────────────
     enable_auto_provisioning: bool = Field(
         default=False,
