@@ -272,6 +272,28 @@ class Settings(BaseSettings):
             "Empty = stored credentials remain plaintext (not recommended)."
         ),
     )
+    credential_encryption_keys: str = Field(
+        default="",
+        description=(
+            "Comma-separated Fernet keys, newest first, for rotation: new values are encrypted with "
+            "the first key, any listed key decrypts. Takes precedence over CREDENTIAL_ENCRYPTION_KEY. "
+            "Rotate with scripts/encrypt_existing_credentials.py --rotate, then drop the old key."
+        ),
+    )
+    credential_allow_plaintext: bool = Field(
+        default=True,
+        description=(
+            "Accept legacy unencrypted credential rows. Set false after "
+            "scripts/encrypt_existing_credentials.py so injected plaintext rows are rejected."
+        ),
+    )
+    strict_security: bool = Field(
+        default=False,
+        description=(
+            "Production guard: refuse to start (and to store plaintext credentials) when the "
+            "security-relevant settings are missing or weak. See src/core/security.py."
+        ),
+    )
 
     # ── Dify Fallback Bot ─────────────────────────────────────────────────────────
     dify_base_url: str = Field(
