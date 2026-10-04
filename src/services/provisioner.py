@@ -12,12 +12,12 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
 
 import httpx
 import structlog
 
 from src.core.config import settings
+from src.services.instance_target import InstanceTargetError, validate_instance_url
 from src.services.mapping import DeviceCredentials, InstanceInfo, InstanceNotFoundError, MappingStorage
 
 logger = structlog.get_logger(__name__)
@@ -42,17 +42,23 @@ def _validate_provisioned_target(instance_uuid: str, instance_url: str) -> None:
     except ValueError as e:
         raise ProvisioningError(f"Provisioning returned invalid instance_uuid: {instance_uuid!r}") from e
 
-    parsed = urlparse(instance_url)
-    if parsed.scheme not in ("ws", "wss"):
-        raise ProvisioningError(f"Instance URL scheme not allowed: {parsed.scheme!r} (expected ws/wss)")
-    if not parsed.hostname:
-        raise ProvisioningError("Instance URL has no host component")
+    try:
+        validate_instance_url(instance_url)
+    except InstanceTargetError as e:
+        raise ProvisioningError(str(e)) from e
 
-    allowed = {h.strip().lower() for h in settings.provisioning_allowed_instance_hosts.split(",") if h.strip()}
-    if allowed and parsed.hostname.lower() not in allowed:
-        raise ProvisioningError(
-            f"Instance URL host {parsed.hostname!r} is not in the PROVISIONING_ALLOWED_INSTANCE_HOSTS allowlist"
-        )
+
+def is_provisioning_allowed(provider: str, user_id: str) -> bool:
+    """PROVISIONING_ALLOWLIST: comma-separated 'provider:user_id' or 'provider:*'; empty = everyone."""
+    entries = [e.strip() for e in settings.provisioning_allowlist.split(",") if e.strip()]
+    if not entries:
+        return True
+    provider = provider.strip().lower()
+    for entry in entries:
+        entry_provider, _, entry_user = entry.partition(":")
+        if entry_provider.strip().lower() == provider and entry_user.strip() in ("*", user_id):
+            return True
+    return False
 
 
 @dataclass
@@ -111,6 +117,11 @@ class InstanceProvisioner:
             user_id=user_id,
             driver=settings.provisioning_driver,
         )
+
+        cap = settings.provisioning_max_instances
+        if cap > 0 and await self.mapping.count_instances() >= cap:
+            logger.error("provisioning_capacity_reached", cap=cap, provider=provider, user_id=user_id)
+            raise ProvisioningError(f"Instance capacity reached (PROVISIONING_MAX_INSTANCES={cap})")
 
         driver = settings.provisioning_driver.lower().strip()
         if driver == "mock":

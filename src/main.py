@@ -29,6 +29,7 @@ from src.api.teams import router as teams_router
 from src.api.trigger import router as trigger_router
 from src.core.config import settings
 from src.core.database import dispose_engine
+from src.core.security import enforce_security_settings
 from src.router import Router
 from src.services.bitrix import BitrixAdapter
 from src.services.chat_adapter import ProviderRegistry
@@ -74,14 +75,7 @@ async def lifespan(app: FastAPI):
         idle_timeout_sec=settings.ws_idle_timeout_sec,
     )
 
-    if not settings.credential_encryption_key.strip():
-        logger.warning(
-            "credential_encryption_disabled",
-            hint=(
-                "Set CREDENTIAL_ENCRYPTION_KEY (Fernet) to encrypt OpenClaw "
-                "private keys and tokens at rest; see SECURITY.md"
-            ),
-        )
+    enforce_security_settings()
 
     # ── Initialize components ─────────────────────────────────────
     mapping = MappingStorage()

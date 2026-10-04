@@ -191,3 +191,47 @@ def test_close_connection_keeps_send_lock_identity():
         return same
 
     assert asyncio.run(run()) is True
+
+
+# ── instance_url re-validation at connect time ─────────────────────────────────
+
+
+def test_connect_refuses_instance_url_outside_the_host_allowlist(monkeypatch):
+    # A row edited in the DB must not make us send device/gateway tokens to an arbitrary host.
+    monkeypatch.setattr(wsm.settings, "provisioning_allowed_instance_hosts", "openclaw-gw")
+    evil = InstanceInfo("ws://attacker.example:1/ws", INFO.credentials)
+
+    async def run():
+        mgr = WSConnectionManager()
+        with pytest.raises(OpenClawConnectionError):
+            await mgr.get_or_create("u", evil)
+        await mgr.close_all()
+
+    asyncio.run(run())
+    assert FakeClient.created == []
+
+
+def test_connect_allows_a_listed_instance_host(monkeypatch):
+    monkeypatch.setattr(wsm.settings, "provisioning_allowed_instance_hosts", "openclaw-gw")
+    ok = InstanceInfo("ws://openclaw-gw:18789/ws", INFO.credentials)
+
+    async def run():
+        mgr = WSConnectionManager()
+        await mgr.get_or_create("u", ok)
+        await mgr.close_all()
+
+    asyncio.run(run())
+    assert len(FakeClient.created) == 1
+
+
+def test_strict_mode_requires_an_instance_host_allowlist(monkeypatch):
+    monkeypatch.setattr(wsm.settings, "provisioning_allowed_instance_hosts", "")
+    monkeypatch.setattr(wsm.settings, "strict_security", True)
+
+    async def run():
+        mgr = WSConnectionManager()
+        with pytest.raises(OpenClawConnectionError):
+            await mgr.get_or_create("u", INFO)
+        await mgr.close_all()
+
+    asyncio.run(run())

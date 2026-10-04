@@ -234,6 +234,18 @@ class Settings(BaseSettings):
         default=60,
         description="Maximum seconds to wait for instance auto-provisioning and readiness",
     )
+    provisioning_allowlist: str = Field(
+        default="",
+        description=(
+            "Who may trigger auto-provisioning: comma-separated 'provider:user_id' or 'provider:*' "
+            "entries (e.g. 'teams:*,telegram:123456'). Empty = anyone who can message a bot "
+            "(set it in production: every provisioned instance costs resources and LLM spend)."
+        ),
+    )
+    provisioning_max_instances: int = Field(
+        default=0,
+        description="Refuse to provision once this many instances exist (0 = unlimited).",
+    )
     provisioning_allowed_instance_hosts: str = Field(
         default="",
         description=(

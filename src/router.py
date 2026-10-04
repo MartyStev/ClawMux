@@ -34,7 +34,7 @@ from src.services.mapping import (
     InstanceNotFoundError,
     MappingStorage,
 )
-from src.services.provisioner import InstanceProvisioner
+from src.services.provisioner import InstanceProvisioner, is_provisioning_allowed
 from src.services.ws_manager import WSConnectionManager
 from src.utils.metrics import messages_total, request_duration, ws_errors_total
 
@@ -209,7 +209,7 @@ class Router:
             except InstanceNotFoundError:
                 log.warning("user_not_mapped")
                 # ── Auto-Provisioning fallback ────────────────────────────────
-                if settings.enable_auto_provisioning:
+                if settings.enable_auto_provisioning and is_provisioning_allowed(event.provider, event.user_id):
                     try:
                         placeholder_id = await adapter.send_reply(
                             event.channel_id,
@@ -241,7 +241,7 @@ class Router:
                         else:
                             await adapter.send_reply(
                                 event.channel_id,
-                                f"❌ Failed to initialize your workspace: {e}",
+                                "❌ Failed to initialize your workspace. Please try again later or contact the administrator.",
                                 root_id=root_id,
                             )
                         return

@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable
 import structlog
 
 from src.core.config import settings
+from src.services.instance_target import InstanceTargetError, validate_instance_url
 from src.services.mapping import InstanceInfo
 from src.services.openclaw_client import OpenClawClient, OpenClawConnectionError
 from src.utils.metrics import ws_active_connections, ws_errors_total
@@ -115,6 +116,12 @@ class WSConnectionManager:
 
     async def _replace_client_locked(self, user_id: str, info: InstanceInfo) -> OpenClawClient:
         """Close any current client and install a freshly connected one. Caller holds the user lock."""
+        try:
+            validate_instance_url(info.instance_url)
+        except InstanceTargetError as e:
+            logger.error("instance_url_rejected", user_id=user_id, error=str(e))
+            raise OpenClawConnectionError(str(e)) from e
+
         old_client = self._clients.get(user_id)
         if old_client is not None:
             logger.info("closing_stale_connection", user_id=user_id)

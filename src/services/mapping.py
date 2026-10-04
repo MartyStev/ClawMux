@@ -349,6 +349,11 @@ class MappingStorage:
                 .where(UserChannel.provider_user_id == provider_user_id)
             )
 
+    async def count_instances(self) -> int:
+        """Number of provisioned instances (used for the provisioning cap)."""
+        async with async_session_factory() as session:
+            return int(await session.scalar(select(func.count()).select_from(Instance)) or 0)
+
     # ── Mutations ──────────────────────────────────────────────────
 
     async def bind_user_instance(
