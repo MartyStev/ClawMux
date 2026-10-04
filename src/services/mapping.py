@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import structlog
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 
@@ -316,24 +316,27 @@ class MappingStorage:
         provider_user_id: str,
         channel_id: str,
     ) -> None:
-        """Persist the last known channel for a provider identity (upsert)."""
+        """
+        Persist the last known channel for a provider identity.
+
+        One atomic upsert; an unchanged channel is a no-op (no dead tuple, no write
+        amplification on the hot path).
+        """
         provider = self._validate_provider(provider)
         async with async_session_factory() as session:
             async with session.begin():
-                updated = await session.execute(
-                    update(UserChannel)
-                    .where(UserChannel.provider == provider)
-                    .where(UserChannel.provider_user_id == provider_user_id)
-                    .values(channel_id=channel_id)
+                stmt = dialect_insert(session, UserChannel.__table__).values(
+                    provider=provider,
+                    provider_user_id=provider_user_id,
+                    channel_id=channel_id,
                 )
-                if updated.rowcount == 0:
-                    await session.execute(
-                        insert(UserChannel).values(
-                            provider=provider,
-                            provider_user_id=provider_user_id,
-                            channel_id=channel_id,
-                        )
+                await session.execute(
+                    stmt.on_conflict_do_update(
+                        index_elements=["provider", "provider_user_id"],
+                        set_={"channel_id": stmt.excluded.channel_id, "updated_at": func.now()},
+                        where=UserChannel.__table__.c.channel_id.is_distinct_from(stmt.excluded.channel_id),
                     )
+                )
 
     async def get_channel(
         self,

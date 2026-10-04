@@ -113,6 +113,8 @@ class Router:
         # of truth is the user_channel table (survives restarts, shared across
         # replicas), this dict only avoids a DB read on the proactive path.
         self._user_channels: dict[str, str] = {}
+        # channels already written to the DB, so unchanged ones are not rewritten on every message
+        self._persisted_channels: dict[str, str] = {}
         # Dify fallback — active only when DIFY_API_KEY is configured
         self._dify: DifyClient | None = (
             DifyClient(
@@ -397,11 +399,14 @@ class Router:
             request_duration.observe(time.monotonic() - _t_start)
 
     async def _remember_channel(self, identity_key: str, provider: str, provider_user_id: str, channel_id: str) -> None:
-        """Cache the last known channel locally and persist it to the DB.
+        """Cache the last known channel locally and persist it to the DB when it changed.
 
-        A DB failure must never break message routing, so it is only logged.
+        A DB failure must never break message routing, so it is only logged; the
+        write is retried on the next message.
         """
         self._user_channels[identity_key] = channel_id
+        if self._persisted_channels.get(identity_key) == channel_id:
+            return
         try:
             await self.mapping.remember_channel(provider, provider_user_id, channel_id)
         except Exception as e:
@@ -411,6 +416,8 @@ class Router:
                 user_id=identity_key,
                 error=str(e),
             )
+            return
+        self._persisted_channels[identity_key] = channel_id
 
     async def _typing_loop(self, adapter: Any, channel_id: str, parent_id: str = "") -> None:
         """Send 'typing...' every 4s until cancelled."""
