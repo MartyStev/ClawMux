@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 import structlog
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.core.config import settings
 from src.services.chat_adapter import BaseChatAdapter, ChannelEvent, ProviderRegistry
@@ -143,6 +144,31 @@ class Router:
         prefix = f"{provider}:"
         return identity_key[len(prefix) :] if identity_key.startswith(prefix) else identity_key
 
+    async def _revalidate_cached_info(self, identity_key: str, event: ChannelEvent, log) -> InstanceInfo | None:
+        """
+        Return the instance for a user that already has a live WS connection,
+        or None when the normal lookup must run.
+
+        The cached connection is checked against the (version-cached) mapping so
+        a revoked or rebound user cannot keep talking to the old instance. A
+        mapping backend outage keeps the cached connection: nothing can have
+        been revoked while the DB is unreachable.
+        """
+        cached = self.ws_manager.get_cached_info(identity_key)
+        if cached is None:
+            return None
+        try:
+            fresh: InstanceInfo | None = await self.mapping.get_instance_by_identity(event.provider, event.user_id)
+        except InstanceNotFoundError:
+            fresh = None
+        except (SQLAlchemyError, OSError) as e:
+            log.warning("mapping_revalidation_failed", error=str(e))
+            return cached
+        if fresh != cached:
+            log.info("cached_connection_invalidated", reason="rebound" if fresh else "revoked")
+            await self.ws_manager.close_connection(identity_key)
+        return fresh
+
     async def handle_event(self, event: ChannelEvent) -> None:
         """
         Process an incoming chat message from any supported provider.
@@ -172,9 +198,7 @@ class Router:
         # Always update channel mapping so proactive messages know where to go
         await self._remember_channel(identity_key, event.provider, event.user_id, event.channel_id)
 
-        # Use cached InstanceInfo if WS connection already exists — avoids a
-        # DB round-trip on every message for connected users.
-        info = self.ws_manager.get_cached_info(identity_key)
+        info = await self._revalidate_cached_info(identity_key, event, log)
         if info is None:
             try:
                 info = await self.mapping.get_instance_by_identity(
