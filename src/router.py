@@ -42,6 +42,25 @@ from src.utils.metrics import messages_total, request_duration, ws_errors_total
 
 logger = structlog.get_logger(__name__)
 
+# Status phrases shown while an answer is being generated
+_THINKING_PHRASES = (
+    "💭 Thinking...",
+    "✍️ Writing an answer...",
+    "🧠 Processing...",
+    "🔍 Reviewing the request...",
+    "⚙️ Working...",
+    "⏳ One moment...",
+    "🤓 Remembering...",
+    "📚 Looking for information...",
+    "✨ Creating a response...",
+    "📝 Formulating a reply...",
+    "🤖 Gears are turning...",
+    "💡 Gathering ideas...",
+    "🧩 Putting the pieces together...",
+    "🚀 Preparing the answer...",
+    "🧐 Analyzing...",
+)
+
 
 class StreamUpdater:
     """
@@ -196,9 +215,9 @@ class Router:
 
         Flow:
           1. Update user → channel mapping
-          2. Look up user's OpenClaw instance
-          3. Send message via persistent WS connection
-          4. Reply via corresponding channel adapter
+          2. Look up user's OpenClaw instance (revalidate / auto-provision / fallback)
+          3. Download attachments, send the message via the persistent WS connection
+          4. Reply via the corresponding channel adapter
         """
         identity_key = self._identity_key(event.provider, event.user_id)
         root_id = getattr(event, "root_id", "")
@@ -219,116 +238,18 @@ class Router:
         # Always update channel mapping so proactive messages know where to go
         await self._remember_channel(identity_key, event.provider, event.user_id, event.channel_id)
 
-        info = await self._revalidate_cached_info(identity_key, event, log)
+        info = await self._resolve_instance(event, adapter, identity_key, root_id, log)
         if info is None:
-            try:
-                info = await self.mapping.get_instance_by_identity(
-                    event.provider,
-                    event.user_id,
-                )
-                log = log.bind(instance_url=info.instance_url)
-            except InstanceNotFoundError:
-                log.warning("user_not_mapped")
-                # ── Auto-Provisioning fallback ────────────────────────────────
-                if settings.enable_auto_provisioning and is_provisioning_allowed(event.provider, event.user_id):
-                    try:
-                        placeholder_id = await adapter.send_reply(
-                            event.channel_id,
-                            "⏳ Initializing your personal OpenClaw workspace...",
-                            root_id=root_id,
-                        )
-                        info = await self.provisioner.provision_instance(
-                            provider=event.provider,
-                            user_id=event.user_id,
-                        )
-                        log = log.bind(instance_url=info.instance_url)
-                        log.info("auto_provisioning_success")
-                        if placeholder_id:
-                            if event.provider == "mattermost":
-                                await adapter.update_reply(
-                                    placeholder_id, "✅ Workspace ready! Processing your message..."
-                                )
-                            else:
-                                await adapter.update_reply(
-                                    placeholder_id,
-                                    "✅ Workspace ready! Processing your message...",
-                                    channel_id=event.channel_id,
-                                )
-                    except Exception as e:
-                        log.error("auto_provisioning_failed", error=str(e))
-                        messages_total.labels(status="provisioning_failed").inc()
-                        if self._dify is not None:
-                            await self._handle_dify_fallback(event, log)
-                        else:
-                            await adapter.send_reply(
-                                event.channel_id,
-                                "❌ Failed to initialize your workspace. Please try again later or contact the administrator.",
-                                root_id=root_id,
-                            )
-                        return
-                elif self._dify is not None:
-                    messages_total.labels(status="unmapped").inc()
-                    await self._handle_dify_fallback(event, log)
-                    return
-                else:
-                    messages_total.labels(status="unmapped").inc()
-                    await adapter.send_reply(
-                        event.channel_id,
-                        "⚠️ No OpenClaw instance is assigned to your account. Please contact the administrator.",
-                        root_id=root_id,
-                    )
-                    return
-        else:
-            log = log.bind(instance_url=info.instance_url)
+            return  # the user was already answered (unmapped, Dify fallback or provisioning failure)
+        log = log.bind(instance_url=info.instance_url)
 
-        # ── Route A: download attachments → shared volume ──────────────
-        message_text = event.text
-        downloaded: list = []
-        adapter_download = getattr(adapter, "download_attachments", None)
-        if event.file_ids or event.attachments:
-            uuid = extract_uuid_from_instance_url(info.instance_url)
-            if uuid:
-                try:
-                    if event.attachments and callable(adapter_download):
-                        # Provider-native attachments (e.g. Teams downloadUrl)
-                        downloaded = await adapter_download(event.attachments, event.channel_id, uuid)
-                    elif event.file_ids and self.file_manager:
-                        # Mattermost file ids fetched via the MM API client
-                        downloaded = await self.file_manager.download_attachments(event.file_ids, uuid)
-                except (OSError, httpx.HTTPError) as e:
-                    log.warning("attachment_download_failed", error=str(e))
-            else:
-                log.warning("attachment_uuid_not_found", instance_url=info.instance_url)
-        if downloaded:
-            attachment_context = build_attachment_context(downloaded)
-            if attachment_context:
-                if not message_text.strip():
-                    message_text = "User attached file(s) without text." + attachment_context
-                else:
-                    message_text = message_text + attachment_context
+        message_text = await self._with_attachments(event, adapter, info, log)
 
-        # Select a random status phrase to show while generating
-        thinking_phrases = [
-            "💭 Thinking...",
-            "✍️ Writing an answer...",
-            "🧠 Processing...",
-            "🔍 Reviewing the request...",
-            "⚙️ Working...",
-            "⏳ One moment...",
-            "🤓 Remembering...",
-            "📚 Looking for information...",
-            "✨ Creating a response...",
-            "📝 Formulating a reply...",
-            "🤖 Gears are turning...",
-            "💡 Gathering ideas...",
-            "🧩 Putting the pieces together...",
-            "🚀 Preparing the answer...",
-            "🧐 Analyzing...",
-        ]
-        placeholder_text = random.choice(thinking_phrases)
         placeholder_id = ""
         try:
-            placeholder_id = await adapter.send_reply(event.channel_id, placeholder_text, root_id=root_id)
+            placeholder_id = await adapter.send_reply(
+                event.channel_id, random.choice(_THINKING_PHRASES), root_id=root_id
+            )
         except Exception as e:
             log.warning("failed_to_create_placeholder", error=str(e))
 
@@ -351,54 +272,8 @@ class Router:
             )
 
             if response:
-                uploaded_file_ids: list[str] = []
-                if media_paths:
-                    uuid = extract_uuid_from_instance_url(info.instance_url)
-                    if uuid:
-                        for container_path in media_paths:
-                            host_path = container_path_to_host(container_path, uuid)
-                            if host_path:
-                                if event.provider == "mattermost" and self.file_manager:
-                                    fid = await self.file_manager.upload_to_mattermost(host_path, event.channel_id)
-                                    if fid:
-                                        uploaded_file_ids.append(fid)
-                                else:
-                                    uploaded_file_ids.append(host_path)
-
-                if uploaded_file_ids:
-                    if placeholder_id:
-                        if event.provider == "mattermost":
-                            await adapter.update_reply(placeholder_id, response)
-                        else:
-                            await adapter.update_reply(placeholder_id, response, channel_id=event.channel_id)
-                        await adapter.send_post_with_files(
-                            channel_id=event.channel_id,
-                            message="",
-                            file_ids_or_paths=uploaded_file_ids,
-                            root_id=root_id,
-                        )
-                    else:
-                        await adapter.send_post_with_files(
-                            channel_id=event.channel_id,
-                            message=response,
-                            file_ids_or_paths=uploaded_file_ids,
-                            root_id=root_id,
-                        )
-                    log.info(
-                        "response_delivered_with_files",
-                        response_len=len(response),
-                        file_ids=uploaded_file_ids,
-                    )
-                else:
-                    if placeholder_id:
-                        if event.provider == "mattermost":
-                            await adapter.update_reply(placeholder_id, response)
-                        else:
-                            await adapter.update_reply(placeholder_id, response, channel_id=event.channel_id)
-                    else:
-                        await adapter.send_reply(event.channel_id, response, root_id=root_id)
-                    log.info("response_delivered", response_len=len(response))
-
+                files = await self._outbound_files(event, info, media_paths)
+                await self._deliver_response(adapter, event, root_id, placeholder_id, response, files, log)
                 messages_total.labels(status="success").inc()
             else:
                 log.warning("empty_response_from_openclaw")
@@ -416,6 +291,145 @@ class Router:
         finally:
             typing_task.cancel()
             request_duration.observe(time.monotonic() - _t_start)
+
+    @staticmethod
+    async def _edit_reply(adapter: Any, event: ChannelEvent, post_id: str, text: str) -> None:
+        """Edit a message; Mattermost addresses posts by id alone, other providers also need the channel."""
+        if event.provider == "mattermost":
+            await adapter.update_reply(post_id, text)
+        else:
+            await adapter.update_reply(post_id, text, channel_id=event.channel_id)
+
+    async def _resolve_instance(
+        self, event: ChannelEvent, adapter: Any, identity_key: str, root_id: str, log: Any
+    ) -> InstanceInfo | None:
+        """
+        The user's OpenClaw instance, or None after the user was told why there is none.
+
+        Order: live connection (revalidated against the mapping) → mapping lookup →
+        auto-provisioning (if enabled and allowed) → Dify fallback → "not assigned" notice.
+        """
+        info = await self._revalidate_cached_info(identity_key, event, log)
+        if info is not None:
+            return info
+        try:
+            return await self.mapping.get_instance_by_identity(event.provider, event.user_id)
+        except InstanceNotFoundError:
+            log.warning("user_not_mapped")
+
+        if settings.enable_auto_provisioning and is_provisioning_allowed(event.provider, event.user_id):
+            return await self._provision_for(event, adapter, root_id, log)
+
+        messages_total.labels(status="unmapped").inc()
+        if self._dify is not None:
+            await self._handle_dify_fallback(event, log)
+        else:
+            await adapter.send_reply(
+                event.channel_id,
+                "⚠️ No OpenClaw instance is assigned to your account. Please contact the administrator.",
+                root_id=root_id,
+            )
+        return None
+
+    async def _provision_for(self, event: ChannelEvent, adapter: Any, root_id: str, log: Any) -> InstanceInfo | None:
+        try:
+            placeholder_id = await adapter.send_reply(
+                event.channel_id,
+                "⏳ Initializing your personal OpenClaw workspace...",
+                root_id=root_id,
+            )
+            info = await self.provisioner.provision_instance(provider=event.provider, user_id=event.user_id)
+            log.bind(instance_url=info.instance_url).info("auto_provisioning_success")
+            if placeholder_id:
+                await self._edit_reply(adapter, event, placeholder_id, "✅ Workspace ready! Processing your message...")
+            return info
+        except Exception as e:
+            log.error("auto_provisioning_failed", error=str(e))
+            messages_total.labels(status="provisioning_failed").inc()
+            if self._dify is not None:
+                await self._handle_dify_fallback(event, log)
+            else:
+                await adapter.send_reply(
+                    event.channel_id,
+                    "❌ Failed to initialize your workspace. Please try again later or contact the administrator.",
+                    root_id=root_id,
+                )
+            return None
+
+    async def _with_attachments(self, event: ChannelEvent, adapter: Any, info: InstanceInfo, log: Any) -> str:
+        """Route A: download attachments to the shared volume and append their paths to the message."""
+        message_text = event.text
+        downloaded: list = []
+        adapter_download = getattr(adapter, "download_attachments", None)
+        if event.file_ids or event.attachments:
+            uuid = extract_uuid_from_instance_url(info.instance_url)
+            if uuid:
+                try:
+                    if event.attachments and callable(adapter_download):
+                        # Provider-native attachments (e.g. Teams downloadUrl)
+                        downloaded = await adapter_download(event.attachments, event.channel_id, uuid)
+                    elif event.file_ids and self.file_manager:
+                        # Mattermost file ids fetched via the MM API client
+                        downloaded = await self.file_manager.download_attachments(event.file_ids, uuid)
+                except (OSError, httpx.HTTPError) as e:
+                    log.warning("attachment_download_failed", error=str(e))
+            else:
+                log.warning("attachment_uuid_not_found", instance_url=info.instance_url)
+        if downloaded:
+            attachment_context = build_attachment_context(downloaded)
+            if attachment_context:
+                if not message_text.strip():
+                    message_text = "User attached file(s) without text."
+                message_text += attachment_context
+        return message_text
+
+    async def _outbound_files(self, event: ChannelEvent, info: InstanceInfo, media_paths: list[str]) -> list[str]:
+        """Route B: map agent-produced container paths to files the adapter can send (ids or host paths)."""
+        if not media_paths:
+            return []
+        uuid = extract_uuid_from_instance_url(info.instance_url)
+        if not uuid:
+            return []
+        files: list[str] = []
+        for container_path in media_paths:
+            host_path = container_path_to_host(container_path, uuid)
+            if not host_path:
+                continue
+            if event.provider == "mattermost" and self.file_manager:
+                file_id = await self.file_manager.upload_to_mattermost(host_path, event.channel_id)
+                if file_id:
+                    files.append(file_id)
+            else:
+                files.append(host_path)
+        return files
+
+    async def _deliver_response(
+        self,
+        adapter: Any,
+        event: ChannelEvent,
+        root_id: str,
+        placeholder_id: str,
+        response: str,
+        files: list[str],
+        log: Any,
+    ) -> None:
+        """Replace the placeholder with the answer (or post it), attaching files when there are any."""
+        if files:
+            if placeholder_id:
+                await self._edit_reply(adapter, event, placeholder_id, response)
+            await adapter.send_post_with_files(
+                channel_id=event.channel_id,
+                message="" if placeholder_id else response,
+                file_ids_or_paths=files,
+                root_id=root_id,
+            )
+            log.info("response_delivered_with_files", response_len=len(response), file_ids=files)
+        else:
+            if placeholder_id:
+                await self._edit_reply(adapter, event, placeholder_id, response)
+            else:
+                await adapter.send_reply(event.channel_id, response, root_id=root_id)
+            log.info("response_delivered", response_len=len(response))
 
     async def _remember_channel(self, identity_key: str, provider: str, provider_user_id: str, channel_id: str) -> None:
         """Cache the last known channel locally and persist it to the DB when it changed.
