@@ -16,6 +16,7 @@ from typing import Optional
 
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Integer,
@@ -27,6 +28,15 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from src.core.crypto import EncryptedText
+
+# Single source of truth for the chat providers; the DB CHECK constraints (migration 004)
+# and mapping.SUPPORTED_PROVIDERS are both derived from / mirror this list.
+PROVIDERS = ("mattermost", "telegram", "bitrix", "slack", "vk_teams", "teams")
+POLLING_PROVIDERS = ("telegram", "vk_teams")
+
+
+def _in_list(column: str, values: tuple[str, ...]) -> str:
+    return f"{column} IN ({', '.join(repr(v) for v in values)})"
 
 
 class Base(DeclarativeBase):
@@ -106,7 +116,6 @@ class AppUser(Base):
         String(128),
         nullable=True,
         unique=True,
-        index=True,
         comment="External user identifier used by Control-Plane API",
     )
     role: Mapped[str | None] = mapped_column(
@@ -129,6 +138,8 @@ class AppUser(Base):
         "UserInstance",
         back_populates="user",
         uselist=False,
+        cascade="all, delete-orphan",
+        passive_deletes=True,
     )
 
 
@@ -144,6 +155,7 @@ class UserIdentity(Base):
     __tablename__ = "user_identity"
     __table_args__ = (
         UniqueConstraint("user_id", "provider", name="uq_user_identity_user_provider"),
+        CheckConstraint(_in_list("provider", PROVIDERS), name="ck_user_identity_provider"),
         # One user account per provider (for example, one Mattermost ID)
         {"comment": "Provider identities for router users"},
     )
@@ -185,7 +197,7 @@ class UserInstance(Base):
 
     instance_uuid: Mapped[str] = mapped_column(
         String(36),
-        ForeignKey("instance.instance_uuid", ondelete="CASCADE"),
+        ForeignKey("instance.instance_uuid", ondelete="RESTRICT"),
         primary_key=True,
     )
     user_id: Mapped[str] = mapped_column(
@@ -211,6 +223,10 @@ class UserChannel(Base):
     """
 
     __tablename__ = "user_channel"
+    __table_args__ = (
+        CheckConstraint(_in_list("provider", PROVIDERS), name="ck_user_channel_provider"),
+        {"comment": "Last known channel per provider identity for proactive delivery"},
+    )
 
     provider: Mapped[str] = mapped_column(String(32), primary_key=True)
     provider_user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
@@ -232,6 +248,11 @@ class PollCursor(Base):
     """
 
     __tablename__ = "poll_cursor"
+    __table_args__ = (
+        CheckConstraint(_in_list("provider", POLLING_PROVIDERS), name="ck_poll_cursor_provider"),
+        CheckConstraint("cursor >= 0", name="ck_poll_cursor_nonneg"),
+        {"comment": "Last consumed long-poll cursor per polling provider"},
+    )
 
     provider: Mapped[str] = mapped_column(String(32), primary_key=True)
     cursor: Mapped[int] = mapped_column(BigInteger, server_default="0")
@@ -252,6 +273,10 @@ class MappingState(Base):
     """
 
     __tablename__ = "mapping_state"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_mapping_state_singleton"),
+        {"comment": "Singleton row: global mapping-cache version"},
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     version: Mapped[int] = mapped_column(BigInteger, server_default="1")

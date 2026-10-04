@@ -26,6 +26,7 @@ from sqlalchemy.exc import IntegrityError
 from src.core.config import settings
 from src.core.database import async_session_factory, dialect_insert
 from src.core.models import (
+    PROVIDERS,
     AppUser,
     Instance,
     MappingState,
@@ -36,14 +37,7 @@ from src.core.models import (
 
 logger = structlog.get_logger(__name__)
 DEFAULT_PROVIDER = "mattermost"
-SUPPORTED_PROVIDERS = {
-    "mattermost",
-    "telegram",
-    "bitrix",
-    "slack",
-    "vk_teams",
-    "teams",
-}
+SUPPORTED_PROVIDERS = set(PROVIDERS)
 
 _MAX_CACHE_ENTRIES = 1000
 
@@ -126,7 +120,7 @@ class MappingStorage:
         if mode == "bump":
             stmt = stmt.on_conflict_do_update(
                 index_elements=["id"],
-                set_={"version": table.c.version + 1},
+                set_={"version": table.c.version + 1, "updated_at": func.now()},
             )
         else:
             stmt = stmt.on_conflict_do_nothing(index_elements=["id"])
