@@ -33,5 +33,5 @@ source = ["src"]
 
 [tool.coverage.report]
 skip_empty = true
-# Measured 2026-09-25: 51% (82 tests). Gate sits a little below to absorb noise.
-fail_under = 48
+# Measured 2026-10-04: 64% (201 tests). Gate sits a little below to absorb noise.
+fail_under = 60
