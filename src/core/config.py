@@ -146,6 +146,11 @@ class Settings(BaseSettings):
         ),
     )
 
+    shutdown_drain_timeout_sec: float = Field(
+        default=10.0,
+        description="Seconds to wait for in-flight message handlers on shutdown before cancelling them",
+    )
+
     # ── WS Connection Manager ─────────────────────────────────────
     ws_idle_timeout_sec: int = Field(
         default=1800,

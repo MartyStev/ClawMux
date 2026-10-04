@@ -39,6 +39,7 @@ from src.services.telegram import TelegramAdapter
 from src.services.vk_teams import VkTeamsAdapter
 from src.services.ws_manager import WSConnectionManager
 from src.utils.health import health_router, init_health
+from src.utils.tasks import drain_background_tasks, start_supervised_listeners
 
 _log_level_int = getattr(logging, settings.log_level.upper(), logging.INFO)
 
@@ -138,13 +139,7 @@ async def lifespan(app: FastAPI):
     init_health(ws_manager, mattermost=router.mattermost, providers=registry)
 
     # Start background listener loops for registered adapters
-    listener_tasks: list[asyncio.Task] = []
-    for adapter in registry.all():
-        t = asyncio.create_task(
-            adapter.start(on_message=router.handle_event),
-            name=f"{adapter.name}-listener",
-        )
-        listener_tasks.append(t)
+    listener_tasks = start_supervised_listeners(registry.all(), router.handle_event)
 
     logger.info("started_ok", active_providers=list(registry.supported_providers()))
 
@@ -161,6 +156,8 @@ async def lifespan(app: FastAPI):
     if listener_tasks:
         await asyncio.gather(*listener_tasks, return_exceptions=True)
 
+    # Let in-flight message handlers finish before their WS/DB resources go away.
+    await drain_background_tasks(timeout=settings.shutdown_drain_timeout_sec)
     await ws_manager.close_all()
     await dispose_engine()
 
