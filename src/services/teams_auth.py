@@ -8,6 +8,7 @@ Two defenses for POST /api/v1/teams/messages:
      adapter's OAuth token is never sent to an attacker-controlled URL (SSRF).
 """
 
+import ipaddress
 from urllib.parse import urlparse
 
 import jwt
@@ -78,18 +79,45 @@ def verify_inbound_token(authorization: str | None) -> None:
     raise TeamsAuthError(f"Token verification failed: {last_error}")
 
 
+def _https_hostname(url: str) -> str:
+    """Lower-cased hostname of an HTTPS URL, or "" for anything else (incl. IP literals)."""
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return ""
+    if parsed.scheme != "https" or not host:
+        return ""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return ""
+
+
+def _host_matches(host: str, allowed_csv: str) -> bool:
+    return any(host == a or host.endswith("." + a) for a in (h.lower() for h in _split_csv(allowed_csv)))
+
+
 def is_allowed_service_url(service_url: str) -> bool:
     """
     True if the serviceUrl is HTTPS and its host matches the configured
     whitelist (exact host or subdomain of a whitelisted entry).
     """
-    parsed = urlparse(service_url)
-    if parsed.scheme != "https":
-        return False
-    host = (parsed.hostname or "").lower()
+    host = _https_hostname(service_url)
+    return bool(host) and _host_matches(host, settings.teams_allowed_service_url_hosts)
+
+
+def is_allowed_download_url(url: str) -> bool:
+    """
+    True if an attachment downloadUrl / FileConsent uploadUrl is HTTPS, not an
+    IP literal, and on the download whitelist or a whitelisted serviceUrl host.
+    These URLs can be chosen by the remote party (e.g. Direct Line), so they
+    must never be fetched or written to blindly.
+    """
+    host = _https_hostname(url)
     if not host:
         return False
-    for allowed in (h.lower() for h in _split_csv(settings.teams_allowed_service_url_hosts)):
-        if host == allowed or host.endswith("." + allowed):
-            return True
-    return False
+    return _host_matches(host, settings.teams_allowed_download_hosts) or _host_matches(
+        host, settings.teams_allowed_service_url_hosts
+    )

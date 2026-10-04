@@ -19,6 +19,11 @@ from src.services.teams import TeamsAdapter, parse_incoming_attachments
 UUID = "11111111-2222-3333-4444-555555555555"
 
 
+@pytest.fixture(autouse=True)
+def _allow_test_hosts(monkeypatch):
+    monkeypatch.setattr(fm_mod.settings, "teams_allowed_download_hosts", "files.test,sp.test,blob.test,d.test")
+
+
 @pytest.fixture()
 def workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(fm_mod.settings, "workspace_base_path", str(tmp_path))
@@ -75,7 +80,7 @@ def test_attachment_filename_extension_from_filetype():
 # ── TeamsAdapter.download_attachments ─────────────────────────────────────────
 
 
-def test_download_personal_upload_uses_bot_token(workspace):
+def test_download_does_not_send_bot_token_to_download_host(workspace):
     seen: dict[str, str] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -106,7 +111,7 @@ def test_download_personal_upload_uses_bot_token(workspace):
     files = asyncio.run(run())
 
     assert seen["url"] == "https://files.test/dl/report.pdf"
-    assert seen["auth"] == "Bearer bot-token"
+    assert seen["auth"] == ""  # bot token only goes to serviceUrl hosts
     assert len(files) == 1
     f = files[0]
     assert f.filename == "report.pdf"

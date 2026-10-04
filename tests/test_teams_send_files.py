@@ -15,6 +15,11 @@ from src.services.teams import _CONTENT_TYPE_FILE_CONSENT, _CONTENT_TYPE_FILE_IN
 FILE_BYTES = b"quarterly report bytes\n" * 20
 
 
+@pytest.fixture(autouse=True)
+def _allow_upload_host(monkeypatch):
+    monkeypatch.setattr(fm_mod.settings, "teams_allowed_download_hosts", "upload.test")
+
+
 @pytest.fixture()
 def workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(fm_mod.settings, "workspace_base_path", str(tmp_path))

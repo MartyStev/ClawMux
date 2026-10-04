@@ -137,6 +137,15 @@ class Settings(BaseSettings):
         ),
     )
 
+    teams_allowed_download_hosts: str = Field(
+        default="sharepoint.com,svc.ms,office.com,asyncgw.teams.microsoft.com,asm.skype.com",
+        description=(
+            "Comma-separated host suffix whitelist for Teams attachment downloadUrl and "
+            "FileConsent uploadUrl (serviceUrl hosts are always accepted). The bot's "
+            "Bearer token is never sent to these hosts, only to serviceUrl hosts."
+        ),
+    )
+
     # ── WS Connection Manager ─────────────────────────────────────
     ws_idle_timeout_sec: int = Field(
         default=1800,

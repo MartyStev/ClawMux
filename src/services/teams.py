@@ -24,6 +24,7 @@ import structlog
 from src.core.config import settings
 from src.services.chat_adapter import BaseChatAdapter, ChannelEvent
 from src.services.file_manager import DownloadedFile, save_streamed_file
+from src.services.teams_auth import is_allowed_download_url, is_allowed_service_url
 
 logger = structlog.get_logger(__name__)
 
@@ -170,8 +171,6 @@ class TeamsAdapter(BaseChatAdapter):
         Only whitelisted HTTPS Bot Framework hosts are accepted — this value
         becomes the base URL for outbound calls carrying our OAuth Bearer token.
         """
-        from src.services.teams_auth import is_allowed_service_url
-
         if not is_allowed_service_url(service_url):
             logger.error(
                 "teams_service_url_not_whitelisted",
@@ -325,7 +324,17 @@ class TeamsAdapter(BaseChatAdapter):
         raw_context = value.get("context")
         context = raw_context if isinstance(raw_context, dict) else {}
         upload_id = str(context.get("upload_id") or "")
-        upload = self._pending_uploads.pop(upload_id, None)
+        upload = self._pending_uploads.get(upload_id)
+        if upload is not None and upload.conversation_id != conversation_id:
+            # Another conversation must not trigger (or cancel) this upload.
+            logger.warning(
+                "teams_file_consent_conversation_mismatch",
+                conversation_id=conversation_id,
+                upload_id=upload_id,
+            )
+            upload = None
+        elif upload is not None:
+            self._pending_uploads.pop(upload_id, None)
 
         if action != "accept":
             logger.info("teams_file_consent_declined", conversation_id=conversation_id, upload_id=upload_id)
@@ -342,7 +351,7 @@ class TeamsAdapter(BaseChatAdapter):
         raw_upload_info = value.get("uploadInfo")
         upload_info = raw_upload_info if isinstance(raw_upload_info, dict) else {}
         upload_url = str(upload_info.get("uploadUrl") or "")
-        if not upload_url.startswith("https://"):
+        if not is_allowed_download_url(upload_url):
             logger.error("teams_upload_url_rejected", conversation_id=conversation_id, upload_url=upload_url[:120])
             await self.send_reply(conversation_id, f"❌ Cannot upload `{upload.filename}`: unsafe upload URL.")
             return {"status": 200}
@@ -492,17 +501,21 @@ class TeamsAdapter(BaseChatAdapter):
 
         download_url = str(content.get("downloadUrl") or "")
         if download_url.startswith("https://"):
+            if not is_allowed_download_url(download_url):
+                logger.warning("teams_download_url_rejected", url=download_url[:120])
+                return None
             token = str(content.get("accessToken") or "")
+            headers: dict[str, str] = {}
             if token:
-                auth = token if token.lower().startswith("bearer ") else f"Bearer {token}"
-            else:
-                auth = f"Bearer {await self._get_access_token()}"
+                headers["Authorization"] = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+            elif is_allowed_service_url(download_url):
+                headers["Authorization"] = f"Bearer {await self._get_access_token()}"
             return await save_streamed_file(
                 self._http_client,
                 download_url,
                 filename,
                 uuid,
-                headers={"Authorization": auth},
+                headers=headers,
                 expected_size=expected_size,
             )
 
@@ -543,11 +556,16 @@ class TeamsAdapter(BaseChatAdapter):
                     download_url = attachment_url
                 elif original_base.startswith("https://"):
                     download_url = f"{original_base.rstrip('/')}/views/original"
+                if download_url and not is_allowed_download_url(download_url):
+                    logger.warning("teams_download_url_rejected", url=download_url[:120])
+                    return None
         except (httpx.HTTPError, ValueError) as e:
             logger.debug("teams_attachment_info_error", attachment_id=att_id, error=str(e))
 
         if not download_url:
             download_url = f"{base}/views/original"
+        if not is_allowed_service_url(download_url):
+            headers = {}
         return await save_streamed_file(
             self._http_client, download_url, filename, uuid, headers=headers, expected_size=expected_size
         )
