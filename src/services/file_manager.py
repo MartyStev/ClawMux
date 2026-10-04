@@ -26,6 +26,10 @@ from src.core.config import settings
 
 log = structlog.get_logger(__name__)
 
+# Only these instance subdirectories may be sent to chats. Everything else under
+# the OpenClaw root (openclaw.json, paired.json, device keys, tokens) is secret.
+_OUTBOUND_DIRS = ("workspace/output", "canvas/documents")
+
 _UUID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
     re.IGNORECASE,
@@ -60,10 +64,10 @@ def container_path_to_host(container_path: str, uuid: str) -> str:
     Convert an absolute path inside the OpenClaw container to the
     corresponding host path accessible through the shared volume.
 
-    The result is guaranteed to stay inside `{workspace_base_path}/{uuid}/`:
-    the path is taken from agent-controlled replies (mediaUrls), so `..`
-    segments and symlink escapes must not reach another tenant's workspace
-    or a host file. Returns "" when the path is rejected.
+    The result is guaranteed to stay inside one of `_OUTBOUND_DIRS` under
+    `{workspace_base_path}/{uuid}/`: the path is taken from agent-controlled
+    replies (mediaUrls), so `..` segments, symlink escapes and paths to the
+    instance's own secrets must not reach a chat. Returns "" when rejected.
 
     Example:
       /home/node/.openclaw/workspace/output/report.xlsx
@@ -84,17 +88,19 @@ def container_path_to_host(container_path: str, uuid: str) -> str:
     base = f"{settings.workspace_base_path}/{uuid}"
     candidate = os.path.normpath(os.path.join(base, relative))
 
-    # 1) Lexical containment: normpath collapses any "../" traversal.
-    if candidate != base and not candidate.startswith(base + os.sep):
-        log.warning("container_path_escape_rejected", container_path=container_path, uuid=uuid)
+    # 1) Lexical containment: normpath collapses any "../" traversal, and the
+    #    result must sit inside an allowlisted outbound directory.
+    allowed_roots = [os.path.join(base, d) for d in _OUTBOUND_DIRS]
+    if not any(candidate.startswith(root + os.sep) for root in allowed_roots):
+        log.warning("container_path_not_allowed", container_path=container_path, uuid=uuid)
         return ""
 
     # 2) Symlink containment: resolve what exists on disk (the agent may have
-    #    created a symlink inside its own workspace pointing elsewhere).
-    #    realpath() on non-existing tails simply keeps the lexical path.
+    #    created a symlink inside its own workspace pointing elsewhere, even
+    #    inside the allowlisted dir). realpath() on non-existing tails simply
+    #    keeps the lexical path.
     resolved = os.path.realpath(candidate)
-    resolved_base = os.path.realpath(base)
-    if resolved != resolved_base and not resolved.startswith(resolved_base + os.sep):
+    if not any(resolved.startswith(os.path.realpath(root) + os.sep) for root in allowed_roots):
         log.warning("container_path_symlink_rejected", container_path=container_path, uuid=uuid)
         return ""
 
