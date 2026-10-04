@@ -19,8 +19,9 @@ from dataclasses import dataclass
 from typing import Any
 
 import structlog
-from sqlalchemy import insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.exc import IntegrityError
 
 from src.core.config import settings
 from src.core.database import async_session_factory
@@ -53,6 +54,10 @@ class InstanceNotFoundError(Exception):
     def __init__(self, identifier: str):
         self.identifier = identifier
         super().__init__(f"No OpenClaw instance found for {identifier!r}")
+
+
+class MappingConflictError(Exception):
+    """Raised when a bind would take over or collide with another user's mapping."""
 
 
 class UnsupportedProviderError(Exception):
@@ -352,6 +357,15 @@ class MappingStorage:
 
     # ── Mutations ──────────────────────────────────────────────────
 
+    @staticmethod
+    def _dialect_insert(session, table):
+        dialect = session.get_bind().dialect.name
+        if dialect == "postgresql":
+            return postgresql.insert(table)
+        if dialect == "sqlite":
+            return sqlite.insert(table)
+        raise RuntimeError(f"Unsupported dialect for upsert: {dialect}")
+
     async def bind_user_instance(
         self,
         provider: str,
@@ -365,86 +379,93 @@ class MappingStorage:
         """
         Create or update AppUser, UserIdentity, Instance, and UserInstance in 3NF DB schema.
         Bumps the global cache version so every replica reloads on next read.
+
+        Idempotent and race-safe: every write is an INSERT ... ON CONFLICT (and, on
+        Postgres, serialized per user by an advisory lock), so concurrent calls for the
+        same user converge instead of failing. Raises MappingConflictError instead of
+        taking over an instance bound to another user, or reusing an identity or
+        external_user_id that belongs to another user.
         """
         provider = self._validate_provider(provider)
         app_user_id = f"{provider}:{provider_user_id}"
         ext_user_id = external_user_id or app_user_id
+        instance_cols = {
+            "instance_url": instance_url,
+            "device_id": credentials.device_id,
+            "public_key_b64": credentials.public_key_b64,
+            "private_key_b64": credentials.private_key_b64,
+            "device_token": credentials.device_token,
+            "gateway_token": credentials.gateway_token,
+        }
 
         async with async_session_factory() as session:
-            async with session.begin():
-                # 1. Upsert Instance
-                stmt_inst = select(Instance).where(Instance.instance_uuid == instance_uuid)
-                res_inst = await session.execute(stmt_inst)
-                inst = res_inst.scalar_one_or_none()
+            try:
+                async with session.begin():
+                    if session.get_bind().dialect.name == "postgresql":
+                        await session.execute(select(func.pg_advisory_xact_lock(func.hashtext(app_user_id))))
 
-                if inst is None:
-                    inst = Instance(
-                        instance_uuid=instance_uuid,
-                        instance_url=instance_url,
-                        device_id=credentials.device_id,
-                        public_key_b64=credentials.public_key_b64,
-                        private_key_b64=credentials.private_key_b64,
-                        device_token=credentials.device_token,
-                        gateway_token=credentials.gateway_token,
+                    # Never overwrite credentials of an instance owned by someone else.
+                    owner = await session.scalar(
+                        select(UserInstance.user_id).where(UserInstance.instance_uuid == instance_uuid)
                     )
-                    session.add(inst)
-                else:
-                    inst.instance_url = instance_url
-                    inst.device_id = credentials.device_id
-                    inst.public_key_b64 = credentials.public_key_b64
-                    inst.private_key_b64 = credentials.private_key_b64
-                    inst.device_token = credentials.device_token
-                    inst.gateway_token = credentials.gateway_token
+                    if owner is not None and owner != app_user_id:
+                        raise MappingConflictError(f"instance {instance_uuid} is already bound to another user")
 
-                # 2. Upsert AppUser
-                stmt_user = select(AppUser).where(AppUser.id == app_user_id)
-                res_user = await session.execute(stmt_user)
-                user = res_user.scalar_one_or_none()
-
-                if user is None:
-                    user = AppUser(
-                        id=app_user_id,
-                        external_user_id=ext_user_id,
-                        role=role,
+                    # 1. Instance
+                    await session.execute(
+                        self._dialect_insert(session, Instance.__table__)
+                        .values(instance_uuid=instance_uuid, **instance_cols)
+                        .on_conflict_do_update(index_elements=["instance_uuid"], set_=instance_cols)
                     )
-                    session.add(user)
-                elif user.role is None and role is not None:
-                    # Preserve a deliberate role, but persist the template role
-                    # selected during provisioning for an unassigned user.
-                    user.role = role
 
-                # 3. Upsert UserIdentity
-                stmt_id = select(UserIdentity).where(
-                    UserIdentity.user_id == app_user_id,
-                    UserIdentity.provider == provider,
-                )
-                res_id = await session.execute(stmt_id)
-                ident = res_id.scalar_one_or_none()
-
-                if ident is None:
-                    ident = UserIdentity(
-                        user_id=app_user_id,
-                        provider=provider,
-                        provider_user_id=provider_user_id,
+                    # 2. AppUser (an existing user keeps its external_user_id and deliberate role)
+                    await session.execute(
+                        self._dialect_insert(session, AppUser.__table__)
+                        .values(id=app_user_id, external_user_id=ext_user_id, role=role)
+                        .on_conflict_do_nothing(index_elements=["id"])
                     )
-                    session.add(ident)
+                    if role is not None:
+                        await session.execute(
+                            update(AppUser).where(AppUser.id == app_user_id, AppUser.role.is_(None)).values(role=role)
+                        )
 
-                # 4. Upsert UserInstance
-                stmt_ui = select(UserInstance).where(UserInstance.user_id == app_user_id)
-                res_ui = await session.execute(stmt_ui)
-                ui = res_ui.scalar_one_or_none()
-
-                if ui is None:
-                    ui = UserInstance(
-                        user_id=app_user_id,
-                        instance_uuid=instance_uuid,
+                    # 3. UserIdentity
+                    await session.execute(
+                        self._dialect_insert(session, UserIdentity.__table__)
+                        .values(user_id=app_user_id, provider=provider, provider_user_id=provider_user_id)
+                        .on_conflict_do_nothing(index_elements=["provider", "provider_user_id"])
                     )
-                    session.add(ui)
-                else:
-                    ui.instance_uuid = instance_uuid
+                    identity_owner = await session.scalar(
+                        select(UserIdentity.user_id).where(
+                            UserIdentity.provider == provider,
+                            UserIdentity.provider_user_id == provider_user_id,
+                        )
+                    )
+                    if identity_owner != app_user_id:
+                        raise MappingConflictError(f"identity {provider}:{provider_user_id} belongs to another user")
 
-                # 5. Bump the global cache version (same transaction)
-                await self._bump_version(session)
+                    # 4. UserInstance — reassign by DELETE + INSERT (the instance is the PK)
+                    await session.execute(
+                        delete(UserInstance).where(
+                            UserInstance.user_id == app_user_id,
+                            UserInstance.instance_uuid != instance_uuid,
+                        )
+                    )
+                    await session.execute(
+                        self._dialect_insert(session, UserInstance.__table__)
+                        .values(instance_uuid=instance_uuid, user_id=app_user_id)
+                        .on_conflict_do_nothing(index_elements=["instance_uuid"])
+                    )
+                    final_owner = await session.scalar(
+                        select(UserInstance.user_id).where(UserInstance.instance_uuid == instance_uuid)
+                    )
+                    if final_owner != app_user_id:
+                        raise MappingConflictError(f"instance {instance_uuid} is already bound to another user")
+
+                    # 5. Bump the global cache version (same transaction)
+                    await self._bump_version(session)
+            except IntegrityError as e:
+                raise MappingConflictError(f"binding {app_user_id} conflicts with an existing mapping") from e
 
         # Our own cached entries are now stale by definition; other replicas
         # detect the version mismatch on their next read.

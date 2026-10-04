@@ -9,13 +9,16 @@ Drivers supported:
 
 import asyncio
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 import httpx
 import structlog
 
 from src.core.config import settings
-from src.services.mapping import DeviceCredentials, InstanceInfo, MappingStorage
+from src.services.mapping import DeviceCredentials, InstanceInfo, InstanceNotFoundError, MappingStorage
 
 logger = structlog.get_logger(__name__)
 
@@ -52,6 +55,12 @@ def _validate_provisioned_target(instance_uuid: str, instance_url: str) -> None:
         )
 
 
+@dataclass
+class _IdentityLock:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0
+
+
 class InstanceProvisioner:
     """
     Manages lazy auto-provisioning of OpenClaw instances.
@@ -59,6 +68,19 @@ class InstanceProvisioner:
 
     def __init__(self, mapping: MappingStorage) -> None:
         self.mapping = mapping
+        self._identity_locks: dict[str, _IdentityLock] = {}
+
+    @asynccontextmanager
+    async def _identity_lock(self, key: str) -> AsyncIterator[None]:
+        entry = self._identity_locks.setdefault(key, _IdentityLock())
+        entry.users += 1
+        try:
+            async with entry.lock:
+                yield
+        finally:
+            entry.users -= 1
+            if entry.users == 0:
+                self._identity_locks.pop(key, None)
 
     async def provision_instance(
         self,
@@ -67,7 +89,22 @@ class InstanceProvisioner:
     ) -> InstanceInfo:
         """
         Auto-provision an OpenClaw instance for an unmapped user and record in DB.
+
+        Calls for the same identity are serialized in this process and re-check the
+        mapping once they hold the lock, so a burst of first messages spawns a
+        single container instead of one per message.
         """
+        async with self._identity_lock(f"{provider}:{user_id}"):
+            try:
+                return await self.mapping.get_instance_by_identity(provider, user_id)
+            except InstanceNotFoundError:
+                return await self._provision_unlocked(provider, user_id)
+
+    async def _provision_unlocked(
+        self,
+        provider: str,
+        user_id: str,
+    ) -> InstanceInfo:
         logger.info(
             "auto_provisioning_started",
             provider=provider,
