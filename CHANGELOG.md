@@ -26,6 +26,36 @@ All notable changes to ClawMux will be documented in this file.
   `PROVISIONING_ALLOWED_INSTANCE_HOSTS` setting (comma-separated, empty = any
   host) allowlists where device/gateway tokens are sent.
 
+- **Review hardening pass** (file isolation, Teams, credentials, access, exposure):
+  inbound downloads no longer follow symlinks out of the tenant directory;
+  outbound files are limited to `workspace/output` and `canvas/documents`;
+  Teams download/upload URLs must be on `TEAMS_ALLOWED_DOWNLOAD_HOSTS` and the bot
+  token only goes to `serviceUrl` hosts; credential encryption supports key
+  rotation (`CREDENTIAL_ENCRYPTION_KEYS`, `--rotate`) and can refuse plaintext;
+  auto-provisioning can be limited with `PROVISIONING_ALLOWLIST` /
+  `PROVISIONING_MAX_INSTANCES`; the instance URL is re-validated before every
+  connect; failed-auth throttling, field limits and a 1 MiB body cap protect the
+  control plane; `STRICT_SECURITY=true` makes weak settings fatal at startup.
+- **Operational endpoints closed**: `/metrics` and `/health/detail` now require
+  the API token (`X-Api-Token` or `Authorization: Bearer`, which Prometheus can
+  send); `/health/ready` no longer returns the database error text; secret query
+  params (`?secret=`, `?secure=`, `?access_token=`) are masked in access logs;
+  upload errors no longer echo host paths to Teams users.
+- **Container hardening**: the image runs as an unprivileged user (uid 10001,
+  read-only app directory) with a `HEALTHCHECK`; `docker-compose.prod.yml`
+  requires `POSTGRES_PASSWORD` and `MM_ADMIN_PASSWORD`; `ATTACHMENT_FILE_MODE`
+  makes the permissions of downloaded files configurable.
+
+### Changed (action required when upgrading)
+- A missing `X-Api-Token` now returns **401** (was 422).
+- `/metrics` and `/health/detail` return **401** without the API token. Add
+  `authorization: {credentials: <API_TOKEN>}` to the Prometheus scrape config, or
+  set `OBSERVABILITY_PUBLIC=true` on a network you trust.
+- Run the container with a uid that can write the `/configs` volume
+  (`CLAWMUX_UID`/`CLAWMUX_GID`); the dev compose keeps root by default.
+- Migration `004` tightens the schema (NOT NULL timestamps, CHECK constraints,
+  `ON DELETE RESTRICT` on `user_instance.instance_uuid`); run `alembic upgrade head`.
+
 ### Fixed
 - **Polling cursors survive restarts**: the Telegram `getUpdates` offset and
   VK Teams `lastEventId` are persisted to the new `poll_cursor` table
