@@ -252,7 +252,7 @@ def _create_exclusive(host_dir: str, name: str) -> tuple[int, str, str]:
             candidate = f"{base}_{_uuid.uuid4().hex[:6]}{ext}"
             continue
         try:
-            os.fchmod(fd, 0o666)
+            os.fchmod(fd, settings.attachment_file_mode_bits)
         except OSError:
             os.close(fd)
             raise

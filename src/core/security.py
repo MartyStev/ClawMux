@@ -45,6 +45,8 @@ def security_problems() -> list[str]:
         problems.append("auto-provisioning is open to everyone: set PROVISIONING_ALLOWLIST")
     if not settings.provisioning_allowed_instance_hosts.strip():
         problems.append("PROVISIONING_ALLOWED_INSTANCE_HOSTS is empty: credentials may be sent to any ws/wss host")
+    if settings.attachment_file_mode_bits & 0o002:
+        problems.append("ATTACHMENT_FILE_MODE leaves downloaded files world-writable: use 664 (shared gid) or 644")
     return problems
 
 

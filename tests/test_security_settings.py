@@ -20,6 +20,7 @@ def secure(monkeypatch):
         "enable_auto_provisioning": True,
         "provisioning_allowlist": "telegram:*",
         "provisioning_allowed_instance_hosts": "openclaw-gw",
+        "attachment_file_mode": "664",
         "strict_security": False,
     }.items():
         monkeypatch.setattr(settings, name, value)

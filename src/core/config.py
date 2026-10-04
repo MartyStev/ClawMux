@@ -4,7 +4,7 @@ ClawMux — Configuration.
 All settings are loaded from environment variables (or an .env file).
 """
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -204,6 +204,15 @@ class Settings(BaseSettings):
         default=50,
         description="Max file size in MB for download/upload. Files over this limit are skipped.",
     )
+    attachment_file_mode: str = Field(
+        default="666",
+        description=(
+            "Octal permission bits for downloaded attachments. The default 666 keeps files "
+            "usable by any container uid but world-writable; prefer 664 with the router and "
+            "OpenClaw sharing a gid, or 644 when the container only reads (STRICT_SECURITY "
+            "flags world-writable modes)."
+        ),
+    )
     container_workspace_root: str = Field(
         default="/home/node/.openclaw/workspace",
         description="Workspace root path inside the OpenClaw container.",
@@ -348,6 +357,21 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", description="Logging level")
 
     model_config = {"env_prefix": "", "env_file": ".env", "extra": "ignore"}
+
+    @field_validator("attachment_file_mode")
+    @classmethod
+    def _valid_file_mode(cls, value: str) -> str:
+        try:
+            bits = int(value.strip().removeprefix("0o"), 8)
+        except ValueError as e:
+            raise ValueError(f"ATTACHMENT_FILE_MODE must be octal permission bits, got {value!r}") from e
+        if not 0 <= bits <= 0o777:
+            raise ValueError(f"ATTACHMENT_FILE_MODE out of range: {value!r}")
+        return value
+
+    @property
+    def attachment_file_mode_bits(self) -> int:
+        return int(self.attachment_file_mode.strip().removeprefix("0o"), 8)
 
 
 settings = Settings()
