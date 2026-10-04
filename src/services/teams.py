@@ -373,7 +373,7 @@ class TeamsAdapter(BaseChatAdapter):
                 return {"status": 200}
         except (OSError, httpx.HTTPError) as e:
             logger.error("teams_upload_error", error=str(e), conversation_id=conversation_id)
-            await self.send_reply(conversation_id, f"❌ Upload of `{upload.filename}` failed: {e}")
+            await self.send_reply(conversation_id, f"❌ Upload of `{upload.filename}` failed. Please try again.")
             return {"status": 200}
 
         activity: dict[str, Any] = {
