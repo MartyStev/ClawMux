@@ -181,6 +181,22 @@ class OpenClawClient:
             and not self._listen_task.done()
         )
 
+    async def wait_closed(self, timeout: float) -> bool:
+        """Wait up to *timeout* seconds for the listen loop to end; True once it has ended."""
+        task = self._listen_task
+        if task is None or task.done():
+            return True
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        return bool(done)
+
+    @property
+    def listen_error(self) -> BaseException | None:
+        """Exception that ended the listen loop, if it ended with one."""
+        task = self._listen_task
+        if task is not None and task.done() and not task.cancelled():
+            return task.exception()
+        return None
+
     async def connect(self) -> None:
         """
         Establish WS, authenticate, then start background _listen_loop().

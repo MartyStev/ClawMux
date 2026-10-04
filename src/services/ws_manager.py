@@ -11,6 +11,7 @@ Key changes vs v1:
 """
 
 import asyncio
+import random
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -23,6 +24,11 @@ from src.services.openclaw_client import OpenClawClient, OpenClawConnectionError
 from src.utils.metrics import ws_active_connections, ws_errors_total
 
 logger = structlog.get_logger(__name__)
+
+_GUARDIAN_POLL_SEC = 60.0
+_GUARDIAN_PAUSE_SEC = 5.0
+_GUARDIAN_BACKOFF_BASE_SEC = 10.0
+_GUARDIAN_BACKOFF_MAX_SEC = 300.0
 
 
 class WSConnectionManager:
@@ -103,25 +109,35 @@ class WSConnectionManager:
                 logger.debug("connection_reused", user_id=user_id)
                 return client
 
-            if client is not None:
-                logger.info("closing_stale_connection", user_id=user_id)
-                await client.close()
-
-            new_client = OpenClawClient(
-                instance_url=info.instance_url,
-                credentials=info.credentials,
-                on_proactive=self._make_proactive_cb(user_id),
-            )
-            await self._connect_with_retry(user_id, new_client)
-
-            self._clients[user_id] = new_client
-            self._user_info[user_id] = info
-            ws_active_connections.set(len(self._clients))
-
-            # Start/restart guardian for this user
+            new_client = await self._replace_client_locked(user_id, info)
             self._start_guardian(user_id)
-
             return new_client
+
+    async def _replace_client_locked(self, user_id: str, info: InstanceInfo) -> OpenClawClient:
+        """Close any current client and install a freshly connected one. Caller holds the user lock."""
+        old_client = self._clients.get(user_id)
+        if old_client is not None:
+            logger.info("closing_stale_connection", user_id=user_id)
+            await old_client.close()
+
+        new_client = OpenClawClient(
+            instance_url=info.instance_url,
+            credentials=info.credentials,
+            on_proactive=self._make_proactive_cb(user_id),
+        )
+        try:
+            await self._connect_with_retry(user_id, new_client)
+        except BaseException:
+            await new_client.close()
+            raise
+
+        self._clients[user_id] = new_client
+        self._user_info[user_id] = info
+        ws_active_connections.set(len(self._clients))
+        return new_client
+
+    async def _sleep(self, delay: float) -> None:
+        await asyncio.sleep(delay)
 
     async def _connect_with_retry(self, user_id: str, client: OpenClawClient) -> None:
         max_retries = settings.ws_reconnect_max_retries
@@ -152,11 +168,10 @@ class WSConnectionManager:
         raise OpenClawConnectionError(f"Failed to connect after {max_retries} attempts: {last_error}")
 
     def _start_guardian(self, user_id: str) -> None:
-        """Start (or restart) the guardian task for a user."""
+        """Start the guardian task for a user unless one is already running."""
         existing = self._guardian_tasks.get(user_id)
         if existing is not None and not existing.done():
-            existing.cancel()
-
+            return
         self._guardian_tasks[user_id] = asyncio.create_task(
             self._guardian_loop(user_id),
             name=f"guardian-{user_id[:8]}",
@@ -164,61 +179,54 @@ class WSConnectionManager:
 
     async def _guardian_loop(self, user_id: str) -> None:
         """
-        Monitor connection health and reconnect on disconnect.
-        Runs indefinitely until shutdown or user is removed.
+        Monitor connection health and reconnect on disconnect, with capped
+        exponential backoff while reconnects keep failing.
         """
         logger.info("guardian_started", user_id=user_id)
-
-        while not self._shutting_down:
-            client = self._clients.get(user_id)
-            if client is None:
-                break
-
-            listen_task = client._listen_task
-            if listen_task is not None and not listen_task.done():
-                try:
-                    # Block until listen_loop exits (= disconnected)
-                    await asyncio.wait_for(asyncio.shield(listen_task), timeout=60)
-                except TimeoutError:
-                    # Still alive — loop back and wait more
-                    continue
-                except asyncio.CancelledError:
+        failures = 0
+        try:
+            while not self._shutting_down:
+                client = self._clients.get(user_id)
+                if client is None:
                     break
-                except Exception:
-                    pass
+                if not await client.wait_closed(_GUARDIAN_POLL_SEC):
+                    continue
+                if self._shutting_down:
+                    break
 
-            if self._shutting_down:
-                break
+                error = client.listen_error
+                logger.info("guardian_detected_disconnect", user_id=user_id, error=str(error) if error else None)
+                await self._sleep(_GUARDIAN_PAUSE_SEC)
 
-            logger.info("guardian_detected_disconnect", user_id=user_id)
-            await asyncio.sleep(5)  # brief pause before reconnect
-
-            try:
                 info = self._user_info.get(user_id)
                 if info is None:
                     logger.warning("guardian_no_info", user_id=user_id)
                     break
 
-                lock = self._get_lock(user_id)
-                async with lock:
-                    old_client = self._clients.get(user_id)
-                    if old_client:
-                        await old_client.close()
-
-                    new_client = OpenClawClient(
-                        instance_url=info.instance_url,
-                        credentials=info.credentials,
-                        on_proactive=self._make_proactive_cb(user_id),
+                try:
+                    async with self._get_lock(user_id):
+                        # close_connection may have run while we waited for the lock
+                        if user_id not in self._user_info:
+                            break
+                        await self._replace_client_locked(user_id, info)
+                except Exception as e:
+                    failures += 1
+                    delay = min(_GUARDIAN_BACKOFF_MAX_SEC, _GUARDIAN_BACKOFF_BASE_SEC * 2 ** (failures - 1))
+                    delay += random.uniform(0, delay * 0.1)  # noqa: S311 — jitter, not security
+                    logger.error(
+                        "guardian_reconnect_failed",
+                        user_id=user_id,
+                        attempt=failures,
+                        retry_in_sec=round(delay, 1),
+                        error=str(e),
                     )
-                    await self._connect_with_retry(user_id, new_client)
-                    self._clients[user_id] = new_client
-                    logger.info("guardian_reconnected", user_id=user_id)
+                    await self._sleep(delay)
+                    continue
 
-            except Exception as e:
-                logger.error("guardian_reconnect_failed", user_id=user_id, error=str(e))
-                await asyncio.sleep(10)
-
-        logger.info("guardian_stopped", user_id=user_id)
+                failures = 0
+                logger.info("guardian_reconnected", user_id=user_id)
+        finally:
+            logger.info("guardian_stopped", user_id=user_id)
 
     async def send_message(
         self,
@@ -240,26 +248,30 @@ class WSConnectionManager:
         self._last_active[user_id] = time.time()  # track activity for idle cleanup
         idempotency_key = str(uuid.uuid4())
 
-        async with self._get_send_lock(user_id):
-            client = await self.get_or_create(user_id, info)
-
-            try:
-                return await client.send_message(
-                    message,
-                    session_key=session_key,
-                    on_stream=on_stream,
-                    idempotency_key=idempotency_key,
-                )
-            except Exception as e:
-                logger.warning("send_failed_reconnecting", user_id=user_id, error=str(e))
-                await client.close()
+        try:
+            async with self._get_send_lock(user_id):
                 client = await self.get_or_create(user_id, info)
-                return await client.send_message(
-                    message,
-                    session_key=session_key,
-                    on_stream=on_stream,
-                    idempotency_key=idempotency_key,
-                )
+
+                try:
+                    return await client.send_message(
+                        message,
+                        session_key=session_key,
+                        on_stream=on_stream,
+                        idempotency_key=idempotency_key,
+                    )
+                except Exception as e:
+                    logger.warning("send_failed_reconnecting", user_id=user_id, error=str(e))
+                    await client.close()
+                    client = await self.get_or_create(user_id, info)
+                    return await client.send_message(
+                        message,
+                        session_key=session_key,
+                        on_stream=on_stream,
+                        idempotency_key=idempotency_key,
+                    )
+        finally:
+            # A long streamed answer must not look idle to the cleanup loop.
+            self._last_active[user_id] = time.time()
 
     async def close_connection(self, user_id: str) -> None:
         """Close and remove connection for a specific user."""
@@ -280,8 +292,8 @@ class WSConnectionManager:
                 await client.close()
                 ws_active_connections.set(len(self._clients))
                 logger.info("connection_removed", user_id=user_id)
-            self._locks.pop(user_id, None)
-            self._send_locks.pop(user_id, None)
+            # Locks stay: dropping one that a sender holds or awaits would let the
+            # next caller create a fresh lock and bypass serialization.
 
     @property
     def active_count(self) -> int:
@@ -304,21 +316,24 @@ class WSConnectionManager:
             if self._shutting_down:
                 break
 
-            now = time.time()
-            idle_users = [
-                uid
-                for uid, last in list(self._last_active.items())
-                if (now - last) > idle_timeout and uid in self._clients
-            ]
-
-            for user_id in idle_users:
-                logger.info(
-                    "closing_idle_connection", user_id=user_id, idle_sec=round(now - self._last_active[user_id])
-                )
-                self._last_active.pop(user_id, None)
-                await self.close_connection(user_id)
+            await self._close_idle_connections()
 
         logger.info("cleanup_loop_stopped")
+
+    async def _close_idle_connections(self) -> None:
+        """Close connections idle past the timeout, never one with a send in flight."""
+        idle_timeout = settings.ws_idle_timeout_sec
+        now = time.time()
+        idle_users = [
+            uid for uid, last in list(self._last_active.items()) if (now - last) > idle_timeout and uid in self._clients
+        ]
+        for user_id in idle_users:
+            send_lock = self._send_locks.get(user_id)
+            if send_lock is not None and send_lock.locked():
+                continue
+            logger.info("closing_idle_connection", user_id=user_id, idle_sec=round(now - self._last_active[user_id]))
+            self._last_active.pop(user_id, None)
+            await self.close_connection(user_id)
 
     async def close_all(self) -> None:
         """Close all connections (for graceful shutdown)."""
