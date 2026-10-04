@@ -17,7 +17,9 @@ from collections import deque
 from collections.abc import Callable
 
 import structlog
-from fastapi import Header, HTTPException, Request, status
+from fastapi import HTTPException, Request, status
+from fastapi.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from src.core.config import settings
 
@@ -103,6 +105,42 @@ def verify_shared_secret(request: Request, provided: str, expected: str, *, deta
         raise reject_credentials(request, detail)
 
 
-async def require_api_token(request: Request, x_api_token: str = Header("", alias="x-api-token")) -> None:
+def _presented_token(request: Request) -> str:
+    """The API token from `X-Api-Token`, or `Authorization: Bearer <token>` (what Prometheus can send)."""
+    token = request.headers.get("x-api-token", "")
+    if token:
+        return token
+    scheme, _, credentials = request.headers.get("authorization", "").partition(" ")
+    return credentials.strip() if scheme.lower() == "bearer" else ""
+
+
+def check_api_token(request: Request) -> None:
+    verify_shared_secret(request, _presented_token(request), settings.api_token, detail="Invalid or missing API token")
+
+
+async def require_api_token(request: Request) -> None:
     """FastAPI dependency guarding the control-plane endpoints."""
-    verify_shared_secret(request, x_api_token, settings.api_token, detail="Invalid or missing API token")
+    check_api_token(request)
+
+
+async def require_observability_token(request: Request) -> None:
+    """Same as require_api_token, unless OBSERVABILITY_PUBLIC opens the operational endpoints."""
+    if not settings.observability_public:
+        check_api_token(request)
+
+
+class MetricsGuard:
+    """ASGI wrapper requiring the API token in front of an app such as the Prometheus exporter."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and not settings.observability_public:
+            try:
+                check_api_token(Request(scope))
+            except HTTPException as e:
+                response = JSONResponse({"detail": e.detail}, status_code=e.status_code, headers=e.headers)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)

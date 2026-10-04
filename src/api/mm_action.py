@@ -42,6 +42,9 @@ async def proxy_mm_action(
     except Exception as e:
         raise HTTPException(status_code=400, detail="Invalid JSON") from e
 
+    if not isinstance(payload, dict) or not isinstance(payload.get("context", {}), dict):
+        raise HTTPException(status_code=400, detail="Invalid payload")
+
     context = payload.get("context", {})
     logger.info("proxy_mm_action", task_id=context.get("task_id"), action=context.get("action"))
 

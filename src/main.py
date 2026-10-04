@@ -20,6 +20,7 @@ import uvicorn
 from fastapi import FastAPI
 from prometheus_client import make_asgi_app
 
+from src.api.auth import MetricsGuard
 from src.api.bitrix import router as bitrix_router
 from src.api.body_limit import BodySizeLimitMiddleware
 from src.api.mapping import router as mapping_router
@@ -41,6 +42,7 @@ from src.services.telegram import TelegramAdapter
 from src.services.vk_teams import VkTeamsAdapter
 from src.services.ws_manager import WSConnectionManager
 from src.utils.health import health_router, init_health
+from src.utils.log_redaction import RedactQuerySecretsFilter
 from src.utils.tasks import drain_background_tasks, start_supervised_listeners
 
 _log_level_int = getattr(logging, settings.log_level.upper(), logging.INFO)
@@ -61,6 +63,9 @@ structlog.configure(
 )
 
 logger = structlog.get_logger(__name__)
+
+# ?secret= / ?secure= are the only way some integrations can authenticate; keep them out of access logs
+logging.getLogger("uvicorn.access").addFilter(RedactQuerySecretsFilter())
 
 
 @asynccontextmanager
@@ -183,8 +188,7 @@ app.include_router(bitrix_router)
 app.include_router(teams_router)
 
 # Prometheus metrics endpoint
-metrics_app = make_asgi_app()
-app.mount("/metrics", metrics_app)
+app.mount("/metrics", MetricsGuard(make_asgi_app()))
 
 
 if __name__ == "__main__":

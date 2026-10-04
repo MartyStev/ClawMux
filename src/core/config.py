@@ -270,6 +270,14 @@ class Settings(BaseSettings):
         default=1_048_576,
         description="Reject request bodies larger than this (413) before parsing",
     )
+    observability_public: bool = Field(
+        default=False,
+        description=(
+            "Serve /metrics and /health/detail without a token. Default false: they require the API "
+            "token (X-Api-Token or Authorization: Bearer). Enable only when the port is not reachable "
+            "from untrusted networks. /health and /health/ready are always open."
+        ),
+    )
     mm_action_proxy_url: str = Field(
         default="http://tools-server:3000/mm/action",
         description=("Internal endpoint used by /api/v1/mm/action proxy for Mattermost interactive buttons."),
