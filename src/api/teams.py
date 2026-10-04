@@ -7,6 +7,8 @@ Receives incoming activities from Azure Bot Service / Bot Framework Connector
 and forwards them to the multi-channel Router.
 """
 
+import asyncio
+
 import structlog
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -27,8 +29,9 @@ async def teams_webhook_messages(request: Request) -> Response:
     Receive activities from Azure Bot Framework.
     """
     # ── Verify Bot Framework JWT (signature / aud / iss / exp) ──────
+    # Blocking: PyJWKClient fetches the JWKS over urllib, so keep it off the loop.
     try:
-        verify_inbound_token(request.headers.get("authorization"))
+        await asyncio.to_thread(verify_inbound_token, request.headers.get("authorization"))
     except TeamsAuthError as e:
         logger.warning("teams_webhook_unauthorized", error=str(e))
         raise HTTPException(status_code=401, detail="Unauthorized activity") from e

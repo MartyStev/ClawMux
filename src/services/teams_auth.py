@@ -9,11 +9,12 @@ Two defenses for POST /api/v1/teams/messages:
 """
 
 import ipaddress
+import time
 from urllib.parse import urlparse
 
 import jwt
 import structlog
-from jwt import PyJWKClient
+from jwt import PyJWKClient, PyJWKClientError
 
 from src.core.config import settings
 
@@ -26,6 +27,15 @@ class TeamsAuthError(Exception):
 
 _jwk_clients: dict[str, PyJWKClient] = {}
 
+# PyJWKClient refetches the JWKS whenever a token carries an unknown `kid`, and the
+# endpoint is unauthenticated, so junk tokens with random kids could force a network
+# call per request. After a failed lookup, only kids that already verified once are
+# accepted until the cooldown ends.
+_JWKS_FETCH_TIMEOUT_SEC = 5
+_JWKS_FAILURE_COOLDOWN_SEC = 30.0
+_jwks_cooldown_until: dict[str, float] = {}
+_known_kids: dict[str, set[str]] = {}
+
 
 def _split_csv(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
@@ -33,8 +43,22 @@ def _split_csv(value: str) -> list[str]:
 
 def _get_jwk_client(url: str) -> PyJWKClient:
     if url not in _jwk_clients:
-        _jwk_clients[url] = PyJWKClient(url, lifespan=86400)
+        _jwk_clients[url] = PyJWKClient(url, lifespan=86400, timeout=_JWKS_FETCH_TIMEOUT_SEC)
     return _jwk_clients[url]
+
+
+def _signing_key(jwks_url: str, token: str):
+    kid = str(jwt.get_unverified_header(token).get("kid") or "")
+    now = time.monotonic()
+    if now < _jwks_cooldown_until.get(jwks_url, 0.0) and kid not in _known_kids.get(jwks_url, set()):
+        raise PyJWKClientError("JWKS lookup for unknown kid is on cooldown")
+    try:
+        key = _get_jwk_client(jwks_url).get_signing_key_from_jwt(token)
+    except PyJWKClientError:
+        _jwks_cooldown_until[jwks_url] = now + _JWKS_FAILURE_COOLDOWN_SEC
+        raise
+    _known_kids.setdefault(jwks_url, set()).add(kid)
+    return key
 
 
 def verify_inbound_token(authorization: str | None) -> None:
@@ -60,7 +84,7 @@ def verify_inbound_token(authorization: str | None) -> None:
     last_error: Exception | None = None
     for jwks_url in jwks_urls:
         try:
-            signing_key = _get_jwk_client(jwks_url).get_signing_key_from_jwt(token)
+            signing_key = _signing_key(jwks_url, token)
             jwt.decode(
                 token,
                 signing_key.key,
