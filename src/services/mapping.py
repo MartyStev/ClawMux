@@ -24,7 +24,7 @@ from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 
 from src.core.config import settings
-from src.core.database import async_session_factory
+from src.core.database import async_session_factory, dialect_insert
 from src.core.models import (
     AppUser,
     Instance,
@@ -357,15 +357,6 @@ class MappingStorage:
 
     # ── Mutations ──────────────────────────────────────────────────
 
-    @staticmethod
-    def _dialect_insert(session, table):
-        dialect = session.get_bind().dialect.name
-        if dialect == "postgresql":
-            return postgresql.insert(table)
-        if dialect == "sqlite":
-            return sqlite.insert(table)
-        raise RuntimeError(f"Unsupported dialect for upsert: {dialect}")
-
     async def bind_user_instance(
         self,
         provider: str,
@@ -413,14 +404,14 @@ class MappingStorage:
 
                     # 1. Instance
                     await session.execute(
-                        self._dialect_insert(session, Instance.__table__)
+                        dialect_insert(session, Instance.__table__)
                         .values(instance_uuid=instance_uuid, **instance_cols)
                         .on_conflict_do_update(index_elements=["instance_uuid"], set_=instance_cols)
                     )
 
                     # 2. AppUser (an existing user keeps its external_user_id and deliberate role)
                     await session.execute(
-                        self._dialect_insert(session, AppUser.__table__)
+                        dialect_insert(session, AppUser.__table__)
                         .values(id=app_user_id, external_user_id=ext_user_id, role=role)
                         .on_conflict_do_nothing(index_elements=["id"])
                     )
@@ -431,7 +422,7 @@ class MappingStorage:
 
                     # 3. UserIdentity
                     await session.execute(
-                        self._dialect_insert(session, UserIdentity.__table__)
+                        dialect_insert(session, UserIdentity.__table__)
                         .values(user_id=app_user_id, provider=provider, provider_user_id=provider_user_id)
                         .on_conflict_do_nothing(index_elements=["provider", "provider_user_id"])
                     )
@@ -452,7 +443,7 @@ class MappingStorage:
                         )
                     )
                     await session.execute(
-                        self._dialect_insert(session, UserInstance.__table__)
+                        dialect_insert(session, UserInstance.__table__)
                         .values(instance_uuid=instance_uuid, user_id=app_user_id)
                         .on_conflict_do_nothing(index_elements=["instance_uuid"])
                     )

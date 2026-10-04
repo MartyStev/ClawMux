@@ -5,7 +5,9 @@ Uses SQLAlchemy 2.0 async with asyncpg driver.
 """
 
 from collections.abc import AsyncGenerator
+from typing import Any
 
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -28,6 +30,16 @@ async_session_factory = async_sessionmaker(
     class_=AsyncSession,
     expire_on_commit=False,
 )
+
+
+def dialect_insert(session: AsyncSession, table: Any) -> Any:
+    """Dialect-specific INSERT supporting ON CONFLICT (Postgres in production, SQLite in tests)."""
+    dialect = session.get_bind().dialect.name
+    if dialect == "postgresql":
+        return postgresql.insert(table)
+    if dialect == "sqlite":
+        return sqlite.insert(table)
+    raise RuntimeError(f"Unsupported dialect for upsert: {dialect}")
 
 
 async def get_session() -> AsyncGenerator[AsyncSession, None]:

@@ -44,17 +44,81 @@ def test_load_returns_zero_without_row(sqlite_db):
 # ── failure degradation ────────────────────────────────────────────
 
 
-def test_load_and_save_swallow_db_errors(monkeypatch):
-    class _Broken:
-        def __call__(self):
-            raise RuntimeError("db down")
+class _FlakyFactory:
+    """Session factory that raises for the first `failures` calls, then delegates."""
 
+    def __init__(self, real, failures: int) -> None:
+        self.real = real
+        self.failures = failures
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise RuntimeError("db down")
+        return self.real()
+
+
+@pytest.fixture()
+def fast_retries(monkeypatch):
     import src.services.poll_cursor as mod
 
-    monkeypatch.setattr(mod, "async_session_factory", _Broken())
+    monkeypatch.setattr(mod, "_LOAD_RETRY_DELAY_SEC", 0.0)
+    return mod
+
+
+def test_save_swallows_db_errors(monkeypatch):
+    import src.services.poll_cursor as mod
+
+    monkeypatch.setattr(mod, "async_session_factory", _FlakyFactory(None, failures=99))
+    asyncio.run(PollCursorStore("telegram").save(5))  # no raise: polling must go on
+
+
+def test_load_retries_transient_db_errors(sqlite_db, monkeypatch, fast_retries):
+    asyncio.run(PollCursorStore("telegram").save(42))
+    flaky = _FlakyFactory(sqlite_db, failures=2)
+    monkeypatch.setattr(fast_retries, "async_session_factory", flaky)
+
+    assert asyncio.run(PollCursorStore("telegram").load()) == 42
+    assert flaky.calls == 3
+
+
+def test_load_fails_closed_instead_of_returning_zero(monkeypatch, fast_retries):
+    # Returning 0 here would replay the provider's whole buffered backlog.
+    flaky = _FlakyFactory(None, failures=99)
+    monkeypatch.setattr(fast_retries, "async_session_factory", flaky)
+
+    with pytest.raises(fast_retries.PollCursorUnavailableError):
+        asyncio.run(PollCursorStore("telegram").load())
+    assert flaky.calls == fast_retries._LOAD_ATTEMPTS
+
+
+def test_save_is_a_single_monotonic_upsert(sqlite_db):
     store = PollCursorStore("telegram")
-    assert asyncio.run(store.load()) == 0  # no raise
-    asyncio.run(store.save(5))  # no raise
+
+    async def run():
+        await asyncio.gather(*(store.save(n) for n in (5, 90, 7, 90, 3)))
+        return await store.load()
+
+    assert asyncio.run(run()) == 90
+
+
+def test_adapter_start_aborts_when_cursor_cannot_be_loaded():
+    from src.services.poll_cursor import PollCursorUnavailableError
+    from src.services.telegram import TelegramAdapter
+
+    class _Unavailable:
+        async def load(self) -> int:
+            raise PollCursorUnavailableError("db down")
+
+        async def save(self, cursor: int) -> None:  # noqa: ARG002
+            return None
+
+    adapter = TelegramAdapter(bot_token="t", base_url="https://example.invalid", cursor_store=_Unavailable())
+    adapter._http_client.get = _client_that_fails()  # type: ignore[method-assign]
+
+    with pytest.raises(PollCursorUnavailableError):
+        asyncio.run(adapter.start(on_message=lambda e: asyncio.sleep(0)))
 
 
 # ── adapter resume behaviour (fake cursor store) ───────────────────
