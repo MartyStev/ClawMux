@@ -159,25 +159,20 @@ async def save_streamed_file(
         )
         return None
 
-    host_dir = f"{settings.workspace_base_path}/{uuid}/workspace/downloads"
-    await asyncio.to_thread(os.makedirs, host_dir, exist_ok=True)
+    host_dir = await asyncio.to_thread(safe_downloads_dir, uuid)
+    if host_dir is None:
+        return None
 
     name = sanitize_filename(filename, fallback=f"file_{uuid[:8] or 'anon'}")
-    host_path = os.path.join(host_dir, name)
-    if await asyncio.to_thread(os.path.exists, host_path):
-        base, ext = os.path.splitext(name)
-        import uuid as _uuid
-
-        name = f"{base}_{_uuid.uuid4().hex[:6]}{ext}"
-        host_path = os.path.join(host_dir, name)
-
+    host_path = ""
     written = 0
     content_type = "application/octet-stream"
     try:
         async with client.stream("GET", url, headers=headers or {}) as response:
             response.raise_for_status()
             content_type = response.headers.get("content-type", content_type)
-            async with aiofiles.open(host_path, "wb") as f:
+            fd, name, host_path = await asyncio.to_thread(_create_exclusive, host_dir, name)
+            async with aiofiles.open(fd, "wb") as f:
                 async for chunk in response.aiter_bytes(chunk_size=65536):
                     await f.write(chunk)
                     written += len(chunk)
@@ -197,11 +192,6 @@ async def save_streamed_file(
         log.warning("attachment_stream_download_error", url=url[:120], filename=name, error=str(e))
         return None
 
-    try:
-        await asyncio.to_thread(os.chmod, host_path, 0o666)
-    except OSError as e:
-        log.warning("chmod_failed", error=str(e))
-
     container_path = f"{settings.container_workspace_root}/downloads/{name}"
     log.info("attachment_downloaded", filename=name, size_bytes=written, mime_type=content_type, host_path=host_path)
     return DownloadedFile(
@@ -211,6 +201,57 @@ async def save_streamed_file(
         size_bytes=written,
         mime_type=content_type,
     )
+
+
+def safe_downloads_dir(uuid: str) -> str | None:
+    """
+    Return the tenant's downloads directory, creating it if needed.
+
+    The agent controls its own workspace, so `workspace/downloads` may have been
+    replaced with a symlink into another tenant's tree (or this tenant's config
+    dir). The directory is accepted only when it resolves to exactly
+    `<realpath(base)>/<uuid>/workspace/downloads`.
+    """
+    host_dir = f"{settings.workspace_base_path}/{uuid}/workspace/downloads"
+    expected = os.path.join(os.path.realpath(f"{settings.workspace_base_path}/{uuid}"), "workspace", "downloads")
+    try:
+        os.makedirs(host_dir, exist_ok=True)
+    except OSError as e:
+        log.warning("downloads_dir_unavailable", uuid=uuid, error=str(e))
+        return None
+    if os.path.realpath(host_dir) != expected:
+        log.warning("downloads_dir_symlink_rejected", uuid=uuid)
+        return None
+    return host_dir
+
+
+def _create_exclusive(host_dir: str, name: str) -> tuple[int, str, str]:
+    """
+    Atomically create a new file in host_dir and return (fd, name, path).
+
+    O_EXCL|O_NOFOLLOW makes an existing name (including a dangling symlink)
+    fail instead of being followed, so a collision gets a random suffix and a
+    planted link can never redirect the write.
+    """
+    import uuid as _uuid
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    base, ext = os.path.splitext(name)
+    candidate = name
+    for _ in range(8):
+        path = os.path.join(host_dir, candidate)
+        try:
+            fd = os.open(path, flags, 0o666)
+        except FileExistsError:
+            candidate = f"{base}_{_uuid.uuid4().hex[:6]}{ext}"
+            continue
+        try:
+            os.fchmod(fd, 0o666)
+        except OSError:
+            os.close(fd)
+            raise
+        return fd, candidate, path
+    raise FileExistsError(f"could not allocate a free filename for {name}")
 
 
 class _StreamTooLarge(Exception):
@@ -251,8 +292,9 @@ class FileManager:
         if not file_ids:
             return []
 
-        host_dir = f"{settings.workspace_base_path}/{uuid}/workspace/downloads"
-        await asyncio.to_thread(os.makedirs, host_dir, exist_ok=True)
+        host_dir = await asyncio.to_thread(safe_downloads_dir, uuid)
+        if host_dir is None:
+            return []
 
         results: list[DownloadedFile] = []
         max_bytes = settings.attachment_max_size_mb * 1024 * 1024
@@ -296,27 +338,19 @@ class FileManager:
             )
             return None
 
-        # Resolve final filename (avoid collisions)
-        host_path = os.path.join(host_dir, filename)
-        if await asyncio.to_thread(os.path.exists, host_path):
-            base, ext = os.path.splitext(filename)
-            import uuid as _uuid
-
-            filename = f"{base}_{_uuid.uuid4().hex[:6]}{ext}"
-            host_path = os.path.join(host_dir, filename)
-
-        # Download binary content directly to disk via stream
-        async with self._http_client.stream("GET", f"/files/{file_id}") as response:
-            response.raise_for_status()
-            async with aiofiles.open(host_path, "wb") as f:
-                async for chunk in response.aiter_bytes(chunk_size=65536):
-                    await f.write(chunk)
-
-        # Make file readable/writable by everyone so container can access it
+        # Download binary content directly to disk via stream. The filename is
+        # claimed atomically (never follows planted symlinks) once the response is OK.
+        host_path = ""
         try:
-            await asyncio.to_thread(os.chmod, host_path, 0o666)
-        except OSError as e:
-            self._log.warning("chmod_failed", error=str(e))
+            async with self._http_client.stream("GET", f"/files/{file_id}") as response:
+                response.raise_for_status()
+                fd, filename, host_path = await asyncio.to_thread(_create_exclusive, host_dir, filename)
+                async with aiofiles.open(fd, "wb") as f:
+                    async for chunk in response.aiter_bytes(chunk_size=65536):
+                        await f.write(chunk)
+        except httpx.HTTPError:
+            await asyncio.to_thread(_unlink_quietly, host_path)
+            raise
 
         container_path = f"{settings.container_workspace_root}/downloads/{filename}"
 
