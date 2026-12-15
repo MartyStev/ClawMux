@@ -4,6 +4,16 @@ All notable changes to ClawMux will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Microsoft Teams file support, both directions.** Inbound: file/image
+  attachments are read from the activity (`downloadUrl`, or the connector
+  attachment endpoints against the allowlisted `serviceUrl`) and written to the
+  user's `workspace/downloads/`, reusing the Mattermost size/sanitize guards.
+  Outbound: `send_post_with_files` posts a `FileConsentCard` per file, and on
+  `fileConsent/invoke` acceptance uploads the bytes to the one-time OneDrive
+  `uploadUrl` and renders a `file.info` card — no more "attachment" text stubs.
+  Requires `"supportsFiles": true` in the Teams app manifest.
+
 ### Security
 - **Workspace path traversal closed**: `container_path_to_host()` now rejects
   any agent-controlled path (OpenClaw `mediaUrl(s)`) that normalizes outside
@@ -15,6 +25,65 @@ All notable changes to ClawMux will be documented in this file.
   component) and `instance_url` must use the `ws`/`wss` scheme; the new
   `PROVISIONING_ALLOWED_INSTANCE_HOSTS` setting (comma-separated, empty = any
   host) allowlists where device/gateway tokens are sent.
+
+- **Review hardening pass** (file isolation, Teams, credentials, access, exposure):
+  inbound downloads no longer follow symlinks out of the tenant directory;
+  outbound files are limited to `workspace/output` and `canvas/documents`;
+  Teams download/upload URLs must be on `TEAMS_ALLOWED_DOWNLOAD_HOSTS` and the bot
+  token only goes to `serviceUrl` hosts; credential encryption supports key
+  rotation (`CREDENTIAL_ENCRYPTION_KEYS`, `--rotate`) and can refuse plaintext;
+  auto-provisioning can be limited with `PROVISIONING_ALLOWLIST` /
+  `PROVISIONING_MAX_INSTANCES`; the instance URL is re-validated before every
+  connect; failed-auth throttling, field limits and a 1 MiB body cap protect the
+  control plane; `STRICT_SECURITY=true` makes weak settings fatal at startup.
+- **Operational endpoints closed**: `/metrics` and `/health/detail` now require
+  the API token (`X-Api-Token` or `Authorization: Bearer`, which Prometheus can
+  send); `/health/ready` no longer returns the database error text; secret query
+  params (`?secret=`, `?secure=`, `?access_token=`) are masked in access logs;
+  upload errors no longer echo host paths to Teams users.
+- **Container hardening**: the image runs as an unprivileged user (uid 10001,
+  read-only app directory) with a `HEALTHCHECK`; `docker-compose.prod.yml`
+  requires `POSTGRES_PASSWORD` and `MM_ADMIN_PASSWORD`; `ATTACHMENT_FILE_MODE`
+  makes the permissions of downloaded files configurable.
+
+### Performance
+- Instance lookups no longer read `mapping_state.version` from the database on
+  every call: it is cached for `MAPPING_VERSION_TTL_SEC` (default 1 s) and the
+  in-process caches evict least-recently-used entries instead of clearing.
+- The last chat channel is written once per change with a single atomic upsert
+  (it was an UPDATE, and a racy INSERT on first use, for every inbound message).
+- The database pool is configurable (`DB_POOL_*`) with connect, command,
+  statement and idle-in-transaction timeouts and a PgBouncer mode, and
+  `MAX_CONCURRENT_MESSAGES` bounds concurrently processed messages.
+- Replicas starting together no longer race on migrations: `alembic upgrade head`
+  takes a Postgres advisory lock (previously 3 of 4 concurrent runs crashed).
+- The 230-line message handler was split into focused router methods, and the
+  "thinking" placeholder is replaced instead of left behind after an empty
+  answer or an error.
+
+### Changed (action required when upgrading)
+- A missing `X-Api-Token` now returns **401** (was 422).
+- `/metrics` and `/health/detail` return **401** without the API token. Add
+  `authorization: {credentials: <API_TOKEN>}` to the Prometheus scrape config, or
+  set `OBSERVABILITY_PUBLIC=true` on a network you trust.
+- Run the container with a uid that can write the `/configs` volume
+  (`CLAWMUX_UID`/`CLAWMUX_GID`); the dev compose keeps root by default.
+- A mapping change made by another replica is now seen within
+  `MAPPING_VERSION_TTL_SEC` (1 s) instead of on the very next lookup; set it to `0`
+  for the old behaviour.
+- Migration `004` tightens the schema (NOT NULL timestamps, CHECK constraints,
+  `ON DELETE RESTRICT` on `user_instance.instance_uuid`); run `alembic upgrade head`.
+
+### Fixed
+- **Polling cursors survive restarts**: the Telegram `getUpdates` offset and
+  VK Teams `lastEventId` are persisted to the new `poll_cursor` table
+  (migration `003`) and reloaded on adapter start. Previously a restart began
+  polling from zero, replaying up to 24h of already-delivered messages with
+  fresh idempotency keys. Saves are monotonic (a stale write can never rewind
+  the cursor) and DB failures degrade gracefully to in-memory cursors.
+- **VK Teams cursor no longer rewinds**: events may arrive out of order; the
+  adapter now advances `lastEventId` with a max() guard instead of taking the
+  id of the last processed event.
 
 ## [4.0.0] - 2026-09-25
 

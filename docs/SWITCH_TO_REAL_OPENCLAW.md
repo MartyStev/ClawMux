@@ -60,11 +60,11 @@ The `docker-compose.prod.yml` adds a persistent volume `openclaw_state:/home/nod
 ### Step 5: Update the database configuration
 
 ```bash
-# Example UUID used in this project:
-OPENCLAW_INSTANCE_UUID="00000000-0000-4000-8000-000000000001"
+read -r -p "OpenClaw instance UUID: " OPENCLAW_INSTANCE_UUID
 
 # Gateway token (see /home/node/.openclaw/openclaw.json inside openclaw)
-GATEWAY_TOKEN="test-gateway-token-001"
+read -r -s -p "Gateway token: " GATEWAY_TOKEN
+echo
 
 # Important: register not only instance_url, but also device credentials:
 scripts/register_real_openclaw_instance.sh \

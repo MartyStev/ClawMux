@@ -11,12 +11,16 @@ import asyncio
 import os
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import quote
 
+import aiofiles
 import httpx
 import structlog
 
+from src.core.config import settings
 from src.services.chat_adapter import BaseChatAdapter, ChannelEvent
-from src.utils.tasks import fire_and_forget
+from src.services.file_manager import DownloadedFile, save_streamed_file
+from src.services.poll_cursor import PollCursorStore
 
 logger = structlog.get_logger(__name__)
 
@@ -30,13 +34,17 @@ class TelegramAdapter(BaseChatAdapter):
         self,
         bot_token: str,
         base_url: str = "https://api.telegram.org",
+        cursor_store: PollCursorStore | None = None,
     ) -> None:
         self._token = bot_token
+        self._file_url = f"{base_url.rstrip('/')}/file/bot{bot_token}"
         self._api_url = f"{base_url.rstrip('/')}/bot{bot_token}"
         self._http_client = httpx.AsyncClient(timeout=35.0)
         self._running = False
         self._listen_task: asyncio.Task | None = None
         self._last_update_id = 0
+        self._cursor_store = cursor_store
+        self._worker: asyncio.Task | None = None
         self._bot_id = ""
         self._on_message: Callable[[ChannelEvent], Awaitable[None]] | None = None
 
@@ -71,6 +79,10 @@ class TelegramAdapter(BaseChatAdapter):
         self._on_message = on_message
         self._running = True
 
+        if self._cursor_store is None:
+            self._cursor_store = PollCursorStore(self.name)
+        self._last_update_id = await self._cursor_store.load()
+
         # Fetch bot user info to verify token
         try:
             resp = await self._http_client.get(f"{self._api_url}/getMe")
@@ -89,6 +101,7 @@ class TelegramAdapter(BaseChatAdapter):
             logger.error("telegram_login_failed", error=self._redact(str(e)))
             raise
 
+        self._worker = asyncio.create_task(self._cursor_store.worker(on_message), name=f"{self.name}-inbox")
         self._listen_task = asyncio.create_task(
             self._poll_loop(),
             name="telegram-polling",
@@ -119,9 +132,18 @@ class TelegramAdapter(BaseChatAdapter):
                     continue
 
                 updates = data.get("result", [])
-                for update in updates:
-                    self._last_update_id = max(self._last_update_id, update.get("update_id", 0))
-                    await self._handle_update(update)
+                if updates and self._cursor_store is not None:
+                    cursor = self._last_update_id
+                    pending = []
+                    for item in updates:
+                        event_id = int(item.get("update_id", 0))
+                        cursor = max(cursor, event_id)
+                        parsed = self._parse_event(item)
+                        if parsed is not None:
+                            pending.append((event_id, parsed))
+                    if cursor > self._last_update_id:
+                        await self._cursor_store.accept(cursor, pending)
+                        self._last_update_id = cursor
 
             except asyncio.CancelledError:
                 break
@@ -131,11 +153,11 @@ class TelegramAdapter(BaseChatAdapter):
                 logger.error("telegram_poll_exception", error=self._redact(str(e)))
                 await asyncio.sleep(5)
 
-    async def _handle_update(self, update: dict) -> None:
+    def _parse_event(self, update: dict) -> ChannelEvent | None:
         """Parse incoming Telegram update and dispatch ChannelEvent."""
         message = update.get("message") or update.get("channel_post")
         if not message:
-            return
+            return None
 
         from_user = message.get("from", {})
         chat = message.get("chat", {})
@@ -163,7 +185,7 @@ class TelegramAdapter(BaseChatAdapter):
             file_ids.append(message["photo"][-1]["file_id"])
 
         if not text and not file_ids:
-            return
+            return None
 
         event = ChannelEvent(
             provider="telegram",
@@ -175,15 +197,30 @@ class TelegramAdapter(BaseChatAdapter):
             root_id=root_id,
         )
 
-        if self._on_message:
+        return event
 
-            async def _dispatch():
-                try:
-                    await self._on_message(event)
-                except Exception as ex:
-                    logger.error("telegram_on_message_error", error=self._redact(str(ex)))
-
-            fire_and_forget(_dispatch(), name="telegram-on-message")
+    async def download_file_ids(self, file_ids: list[str], uuid: str) -> list[DownloadedFile]:
+        results = []
+        for file_id in file_ids:
+            try:
+                response = await self._http_client.get(f"{self._api_url}/getFile", params={"file_id": file_id})
+                self._check(response)
+                info = response.json().get("result") or {}
+                path = info.get("file_path", "")
+                if not path or any(part in ("", ".", "..") for part in path.split("/")):
+                    continue
+                downloaded = await save_streamed_file(
+                    self._http_client,
+                    f"{self._file_url}/{quote(path)}",
+                    os.path.basename(path),
+                    uuid,
+                    expected_size=int(info.get("file_size") or 0),
+                )
+                if downloaded:
+                    results.append(downloaded)
+            except (httpx.HTTPError, OSError, ValueError):
+                logger.warning("telegram_download_failed")
+        return results
 
     async def send_reply(self, channel_id: str, message: str, root_id: str = "") -> str:
         """Send message to a chat or topic."""
@@ -218,11 +255,13 @@ class TelegramAdapter(BaseChatAdapter):
         }
         try:
             resp = await self._http_client.post(f"{self._api_url}/editMessageText", json=body)
-            # 400 with "message is not modified" is normal in Telegram streaming
-            if resp.status_code not in (200, 400):
-                resp.raise_for_status()
+            if resp.status_code == 400 and "message is not modified" in resp.json().get("description", "").lower():
+                return
+            self._check(resp)
+            if not resp.json().get("ok"):
+                raise httpx.HTTPError("Telegram rejected the edit")
         except httpx.HTTPError as e:
-            logger.warning("telegram_update_reply_warning", post_id=post_id, error=self._redact(str(e)))
+            raise httpx.HTTPError(self._redact(str(e))) from None
 
     async def send_typing(self, channel_id: str, parent_id: str = "") -> None:
         """Send chat action typing indicator."""
@@ -248,38 +287,38 @@ class TelegramAdapter(BaseChatAdapter):
         """Send document files with caption to Telegram chat."""
         last_id = ""
         for item in file_ids_or_paths:
-            if os.path.isfile(item):
-                filename = os.path.basename(item)
-                with open(item, "rb") as fh:
-                    content = fh.read()
-                files = {"document": (filename, content)}
-                data: dict[str, Any] = {"chat_id": channel_id, "caption": message}
-                if root_id and root_id.isdigit():
-                    data["message_thread_id"] = int(root_id)
-                resp = await self._http_client.post(
-                    f"{self._api_url}/sendDocument",
-                    data=data,
-                    files=files,
-                )
+            body: dict[str, Any] = {"chat_id": channel_id, "caption": message}
+            if root_id and root_id.isdigit():
+                body["message_thread_id"] = int(root_id)
+            try:
+                if os.path.isabs(item) or os.path.isfile(item):
+                    limit = settings.attachment_max_size_mb * 1024 * 1024
+                    try:
+                        async with aiofiles.open(item, "rb") as fh:
+                            content = await fh.read(limit + 1)
+                        if len(content) > limit:
+                            raise OSError("file too large")
+                    except OSError:
+                        last_id = await self.send_reply(
+                            channel_id, (message + "\n⚠️ Attachment unavailable or too large.").strip(), root_id
+                        )
+                        message = ""
+                        continue
+                    resp = await self._http_client.post(
+                        f"{self._api_url}/sendDocument",
+                        data=body,
+                        files={"document": (os.path.basename(item), content)},
+                    )
+                else:
+                    body["document"] = item
+                    resp = await self._http_client.post(f"{self._api_url}/sendDocument", json=body)
                 self._check(resp)
-                res = resp.json()
-                last_id = str(res.get("result", {}).get("message_id", ""))
-                # Only put caption on first document
-                message = ""
-            else:
-                # If file_id, send via existing sendDocument file_id
-                body: dict[str, Any] = {
-                    "chat_id": channel_id,
-                    "document": item,
-                    "caption": message,
-                }
-                if root_id and root_id.isdigit():
-                    body["message_thread_id"] = int(root_id)
-                resp = await self._http_client.post(f"{self._api_url}/sendDocument", json=body)
-                self._check(resp)
-                res = resp.json()
-                last_id = str(res.get("result", {}).get("message_id", ""))
-                message = ""
+            except httpx.HTTPError as e:
+                raise httpx.HTTPError(self._redact(str(e))) from None
+            last_id = str(resp.json().get("result", {}).get("message_id", ""))
+            if not last_id:
+                raise RuntimeError("Telegram did not confirm the document")
+            message = ""
 
         return last_id
 
@@ -287,14 +326,14 @@ class TelegramAdapter(BaseChatAdapter):
         """In Telegram, direct message chat ID is identical to the user's telegram user_id."""
         return str(user_id)
 
-    async def stop(self) -> None:
-        """Stop long-polling and close HTTP client."""
+    async def stop_receiving(self) -> None:
         self._running = False
-        if self._listen_task and not self._listen_task.done():
-            self._listen_task.cancel()
-            try:
-                await self._listen_task
-            except asyncio.CancelledError:
-                pass
+        tasks = [task for task in (self._listen_task, self._worker) if task is not None and not task.done()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def stop(self) -> None:
+        await self.stop_receiving()
         await self._http_client.aclose()
         logger.info("telegram_stopped")

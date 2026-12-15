@@ -59,8 +59,23 @@ Already-encrypted rows are skipped, so re-running is safe.
 
 Migrations run automatically on container start (`docker/entrypoint.sh`
 executes `alembic upgrade head` before uvicorn). For local runs execute them
-manually before starting the app. Current schema is at revision `002`
-(`user_channel` + `mapping_state`).
+manually before starting the app. Revision `005` adds `poll_inbox` and
+`006` adds `provision_reservation`. Stop older polling workers before switching
+to the new version. Drain pending deliveries before downgrading below `005`.
+
+Telegram and VK Teams persist normalized messages alongside the cursor until
+processing completes. A worker renews its 90-second lease every 30 seconds.
+After a crash the next worker can resume expired deliveries with the same
+OpenClaw idempotency key. A crash between posting to chat and recording
+completion can still duplicate a reply. Configure credential encryption to
+encrypt queued messages too. Run the rotation script with both keys available
+before removing the previous key.
+
+Provisioning reserves capacity across replicas before calling the external
+orchestrator. The orchestrator should honor the `Idempotency-Key` header for
+retries. Provider IDs may be up to 128 characters. If `provider:user_id`
+exceeds 64 characters, ClawMux uses its SHA-256 hex digest as the internal
+and default external ID. The original provider ID remains in `user_identity`.
 
 ### Health check
 
@@ -92,3 +107,10 @@ This runs the service directly in Python using the same configuration from `.env
 - Store secrets in a secure vault or environment management system.
 - Configure logging and metrics collection to monitor OpenClaw WS activity.
 - Use GitHub Actions or another CI/CD pipeline to validate changes before deploy.
+
+## Capacity and tuning
+
+- **Database connections.** Each process keeps `DB_POOL_SIZE` connections and may open `DB_MAX_OVERFLOW` more under load. Keep `replicas x (DB_POOL_SIZE + DB_MAX_OVERFLOW)` below Postgres `max_connections`; behind PgBouncer in transaction mode set `DB_PGBOUNCER=true`.
+- **Timeouts.** `DB_STATEMENT_TIMEOUT_MS` and `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` are applied as server-side settings on every session, so a stuck query or an abandoned transaction cannot hold a pooled connection indefinitely.
+- **Backpressure.** `MAX_CONCURRENT_MESSAGES` bounds how many messages are processed at once; a burst beyond it waits (the log shows `message_waiting_for_capacity`) instead of exhausting the pool and the OpenClaw sockets.
+- **Multiple replicas.** A mapping change made by one replica reaches the others within `MAPPING_VERSION_TTL_SEC` (default 1 s). Changes made through the same replica, and `POST /api/v1/mappings/reload`, apply immediately.

@@ -7,12 +7,12 @@ Receives incoming chat events from Bitrix24 Chat Bot webhook (ONIMBOTMESSAGEADD)
 and forwards them to the Router.
 """
 
-import secrets
 from typing import Any
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request
 
+from src.api.auth import ensure_not_throttled, reject_credentials, secrets_match
 from src.core.config import settings
 from src.services.chat_adapter import ChannelEvent
 from src.utils.tasks import fire_and_forget
@@ -43,19 +43,24 @@ async def bitrix_webhook_event(request: Request) -> dict[str, Any]:
     """
     # Parse payload (can be JSON or Form-data depending on Bitrix config)
     content_type = request.headers.get("content-type", "")
-    if "application/json" in content_type:
-        payload = await request.json()
-    else:
-        form = await request.form()
-        payload = dict(form)
+    try:
+        if "application/json" in content_type:
+            payload = await request.json()
+        else:
+            payload = dict(await request.form())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail="Malformed request body") from e
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Malformed request body")
 
     # ── Verify webhook secret (BITRIX_INBOUND_SECRET) ──────────────
     if not settings.bitrix_inbound_secret:
         raise HTTPException(status_code=401, detail="Bitrix webhook is disabled")
+    ensure_not_throttled(request)
     inbound_token = _extract_inbound_token(request, payload)
-    if not inbound_token or not secrets.compare_digest(inbound_token, settings.bitrix_inbound_secret):
+    if not secrets_match(inbound_token or "", settings.bitrix_inbound_secret):
         logger.warning("bitrix_webhook_bad_secret")
-        raise HTTPException(status_code=401, detail="Invalid webhook token")
+        raise reject_credentials(request, "Invalid webhook token")
 
     # In Bitrix REST events:
     # event: "ONIMBOTMESSAGEADD"

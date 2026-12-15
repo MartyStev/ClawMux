@@ -1,12 +1,16 @@
 import asyncio
 from typing import Any
 
+import structlog
 from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy import text
 
+from src.api.auth import require_observability_token
 from src.core.database import async_session_factory
 from src.services.chat_adapter import ProviderRegistry
 from src.services.ws_manager import WSConnectionManager
+
+logger = structlog.get_logger(__name__)
 
 health_router = APIRouter(tags=["health"])
 
@@ -42,7 +46,7 @@ async def health():
     }
 
 
-@health_router.get("/health/detail")
+@health_router.get("/health/detail", dependencies=[Depends(require_observability_token)])
 async def health_detail(manager: WSConnectionManager = Depends(_get_ws_manager)):
     """Detailed health check with connection stats."""
     return {
@@ -56,7 +60,6 @@ async def health_detail(manager: WSConnectionManager = Depends(_get_ws_manager))
 async def health_ready(response: Response):
     """Readiness probe checking database and active chat channel adapters."""
     db_ok = False
-    db_error = None
     try:
 
         async def _ping_db():
@@ -66,7 +69,8 @@ async def health_ready(response: Response):
         await asyncio.wait_for(_ping_db(), timeout=2.0)
         db_ok = True
     except Exception as e:
-        db_error = str(e)
+        # Driver errors can contain the DB host, port and user: log them, never return them.
+        logger.warning("readiness_db_check_failed", error=str(e))
 
     channels: dict[str, str] = {}
     channels_ok = True
@@ -93,7 +97,7 @@ async def health_ready(response: Response):
     result: dict[str, Any] = {
         "status": "ready" if is_ready else "degraded",
         "service": "clawmux",
-        "database": "ok" if db_ok else f"down: {db_error}",
+        "database": "ok" if db_ok else "down",
         "channels": channels,
     }
     # Keep backwards-compatible key for existing monitors/tests

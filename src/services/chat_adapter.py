@@ -25,6 +25,10 @@ class ChannelEvent:
     file_ids: list[str] = field(default_factory=list)
     provider: str = "mattermost"
     root_id: str = ""
+    # Structured attachment metadata (raw Bot Framework attachment dicts).
+    # Providers without rich attachment info leave this empty and use file_ids.
+    attachments: list[dict] = field(default_factory=list)
+    delivery_key: str = ""
 
     def __repr__(self) -> str:
         return (
@@ -55,6 +59,10 @@ class BaseChatAdapter(ABC):
     async def start(self, on_message: Callable[[ChannelEvent], Awaitable[None]]) -> None:
         """Connect to provider and start listening for events."""
         ...
+
+    async def stop_receiving(self) -> None:
+        """Quiesce intake without closing the outbound client. Webhooks are stopped by ASGI."""
+        return None
 
     @abstractmethod
     async def stop(self) -> None:

@@ -4,7 +4,7 @@ ClawMux — Configuration.
 All settings are loaded from environment variables (or an .env file).
 """
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -137,6 +137,20 @@ class Settings(BaseSettings):
         ),
     )
 
+    teams_allowed_download_hosts: str = Field(
+        default="sharepoint.com,svc.ms,office.com,asyncgw.teams.microsoft.com,asm.skype.com",
+        description=(
+            "Comma-separated host suffix whitelist for Teams attachment downloadUrl and "
+            "FileConsent uploadUrl (serviceUrl hosts are always accepted). The bot's "
+            "Bearer token is never sent to these hosts, only to serviceUrl hosts."
+        ),
+    )
+
+    shutdown_drain_timeout_sec: float = Field(
+        default=10.0,
+        description="Seconds to wait for in-flight message handlers on shutdown before cancelling them",
+    )
+
     # ── WS Connection Manager ─────────────────────────────────────
     ws_idle_timeout_sec: int = Field(
         default=1800,
@@ -157,6 +171,14 @@ class Settings(BaseSettings):
     openclaw_receive_timeout_sec: int = Field(
         default=300,
         description="Timeout for waiting on a chat.final response from OpenClaw (seconds)",
+    )
+    mapping_version_ttl_sec: float = Field(
+        default=1.0,
+        description=(
+            "How long a replica trusts its last read of mapping_state.version before re-reading it. "
+            "A mapping change made by ANOTHER replica is visible after at most this long; changes made "
+            "by this process and POST /mappings/reload apply immediately. 0 = check on every lookup."
+        ),
     )
     mapping_cache_ttl_sec: int = Field(
         default=300,
@@ -190,6 +212,15 @@ class Settings(BaseSettings):
         default=50,
         description="Max file size in MB for download/upload. Files over this limit are skipped.",
     )
+    attachment_file_mode: str = Field(
+        default="666",
+        description=(
+            "Octal permission bits for downloaded attachments. The default 666 keeps files "
+            "usable by any container uid but world-writable; prefer 664 with the router and "
+            "OpenClaw sharing a gid, or 644 when the container only reads (STRICT_SECURITY "
+            "flags world-writable modes)."
+        ),
+    )
     container_workspace_root: str = Field(
         default="/home/node/.openclaw/workspace",
         description="Workspace root path inside the OpenClaw container.",
@@ -197,6 +228,43 @@ class Settings(BaseSettings):
     workspace_template_path: str = Field(
         default="./templates/default_workspace",
         description="Path to default workspace template directory containing AGENTS.md, openclaw.json, subagents, and mcp configs.",
+    )
+
+    # ── Database pool ─────────────────────────────────────────────
+    db_pool_size: int = Field(default=5, description="Connections kept open per process")
+    db_max_overflow: int = Field(
+        default=10,
+        description=(
+            "Extra connections allowed under load. Budget replicas x (DB_POOL_SIZE + DB_MAX_OVERFLOW) "
+            "against Postgres max_connections."
+        ),
+    )
+    db_pool_timeout_sec: float = Field(default=30.0, description="Wait for a free pooled connection before failing")
+    db_pool_recycle_sec: int = Field(
+        default=1800,
+        description="Recycle connections older than this (proxies and firewalls drop idle ones)",
+    )
+    db_pool_pre_ping: bool = Field(default=True, description="Test a connection on checkout (one cheap round trip)")
+    db_connect_timeout_sec: float = Field(default=10.0, description="asyncpg connect timeout")
+    db_command_timeout_sec: float = Field(default=30.0, description="asyncpg per-command timeout (0 = none)")
+    db_statement_timeout_ms: int = Field(
+        default=15000,
+        description="Server-side statement_timeout for router sessions (0 = none)",
+    )
+    db_idle_in_transaction_timeout_ms: int = Field(
+        default=30000,
+        description="Server-side idle_in_transaction_session_timeout (0 = none)",
+    )
+    db_pgbouncer: bool = Field(
+        default=False,
+        description="Set true behind PgBouncer in transaction mode: disables asyncpg prepared statement caches",
+    )
+    max_concurrent_messages: int = Field(
+        default=200,
+        description=(
+            "Messages processed at the same time (chat events and control-plane triggers). Extra ones "
+            "wait instead of piling up on the DB pool and the OpenClaw sockets. 0 = unlimited."
+        ),
     )
 
     # ── Auto-Provisioning ─────────────────────────────────────────
@@ -220,6 +288,18 @@ class Settings(BaseSettings):
         default=60,
         description="Maximum seconds to wait for instance auto-provisioning and readiness",
     )
+    provisioning_allowlist: str = Field(
+        default="",
+        description=(
+            "Who may trigger auto-provisioning: comma-separated 'provider:user_id' or 'provider:*' "
+            "entries (e.g. 'teams:*,telegram:123456'). Empty = anyone who can message a bot "
+            "(set it in production: every provisioned instance costs resources and LLM spend)."
+        ),
+    )
+    provisioning_max_instances: int = Field(
+        default=0,
+        description="Refuse to provision once this many instances exist (0 = unlimited).",
+    )
     provisioning_allowed_instance_hosts: str = Field(
         default="",
         description=(
@@ -234,6 +314,23 @@ class Settings(BaseSettings):
     api_token: str = Field(
         default="",
         description="Secret token for POST /api/v1/trigger (X-Api-Token header). Empty = endpoint disabled.",
+    )
+    auth_max_failures: int = Field(
+        default=10,
+        description="Failed authentication attempts per client within the window before 429",
+    )
+    auth_failure_window_sec: int = Field(default=60, description="Sliding window for auth_max_failures")
+    max_request_body_bytes: int = Field(
+        default=1_048_576,
+        description="Reject request bodies larger than this (413) before parsing",
+    )
+    observability_public: bool = Field(
+        default=False,
+        description=(
+            "Serve /metrics and /health/detail without a token. Default false: they require the API "
+            "token (X-Api-Token or Authorization: Bearer). Enable only when the port is not reachable "
+            "from untrusted networks. /health and /health/ready are always open."
+        ),
     )
     mm_action_proxy_url: str = Field(
         default="http://tools-server:3000/mm/action",
@@ -256,6 +353,28 @@ class Settings(BaseSettings):
             "and tokens at rest in PostgreSQL. Generate: "
             "python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'. "
             "Empty = stored credentials remain plaintext (not recommended)."
+        ),
+    )
+    credential_encryption_keys: str = Field(
+        default="",
+        description=(
+            "Comma-separated Fernet keys, newest first, for rotation: new values are encrypted with "
+            "the first key, any listed key decrypts. Takes precedence over CREDENTIAL_ENCRYPTION_KEY. "
+            "Rotate with scripts/encrypt_existing_credentials.py --rotate, then drop the old key."
+        ),
+    )
+    credential_allow_plaintext: bool = Field(
+        default=True,
+        description=(
+            "Accept legacy unencrypted credential rows. Set false after "
+            "scripts/encrypt_existing_credentials.py so injected plaintext rows are rejected."
+        ),
+    )
+    strict_security: bool = Field(
+        default=False,
+        description=(
+            "Production guard: refuse to start (and to store plaintext credentials) when the "
+            "security-relevant settings are missing or weak. See src/core/security.py."
         ),
     )
 
@@ -283,6 +402,21 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", description="Logging level")
 
     model_config = {"env_prefix": "", "env_file": ".env", "extra": "ignore"}
+
+    @field_validator("attachment_file_mode")
+    @classmethod
+    def _valid_file_mode(cls, value: str) -> str:
+        try:
+            bits = int(value.strip().removeprefix("0o"), 8)
+        except ValueError as e:
+            raise ValueError(f"ATTACHMENT_FILE_MODE must be octal permission bits, got {value!r}") from e
+        if not 0 <= bits <= 0o777:
+            raise ValueError(f"ATTACHMENT_FILE_MODE out of range: {value!r}")
+        return value
+
+    @property
+    def attachment_file_mode_bits(self) -> int:
+        return int(self.attachment_file_mode.strip().removeprefix("0o"), 8)
 
 
 settings = Settings()

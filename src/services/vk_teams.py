@@ -15,7 +15,7 @@ import httpx
 import structlog
 
 from src.services.chat_adapter import BaseChatAdapter, ChannelEvent
-from src.utils.tasks import fire_and_forget
+from src.services.poll_cursor import PollCursorStore
 
 logger = structlog.get_logger(__name__)
 
@@ -29,6 +29,7 @@ class VkTeamsAdapter(BaseChatAdapter):
         self,
         bot_token: str,
         api_url: str = "https://myteam.mail.ru/bot/v1",
+        cursor_store: PollCursorStore | None = None,
     ) -> None:
         self._token = bot_token.strip()
         self._api_url = api_url.rstrip("/")
@@ -36,6 +37,8 @@ class VkTeamsAdapter(BaseChatAdapter):
         self._running = False
         self._listen_task: asyncio.Task | None = None
         self._last_event_id = 0
+        self._cursor_store = cursor_store
+        self._worker: asyncio.Task | None = None
         self._bot_user_id = ""
         self._on_message: Callable[[ChannelEvent], Awaitable[None]] | None = None
 
@@ -54,6 +57,10 @@ class VkTeamsAdapter(BaseChatAdapter):
         """Connect to VK Teams API and start long polling for events."""
         self._on_message = on_message
         self._running = True
+
+        if self._cursor_store is None:
+            self._cursor_store = PollCursorStore(self.name)
+        self._last_event_id = await self._cursor_store.load()
 
         # Fetch bot user info to verify token (self/get)
         try:
@@ -75,20 +82,21 @@ class VkTeamsAdapter(BaseChatAdapter):
             logger.error("vk_teams_login_failed", error=str(e))
             raise
 
+        self._worker = asyncio.create_task(self._cursor_store.worker(on_message), name=f"{self.name}-inbox")
         self._listen_task = asyncio.create_task(
             self._poll_loop(),
             name="vk-teams-polling",
         )
 
-    async def stop(self) -> None:
-        """Stop adapter and cleanup resources."""
+    async def stop_receiving(self) -> None:
         self._running = False
-        if self._listen_task:
-            self._listen_task.cancel()
-            try:
-                await self._listen_task
-            except asyncio.CancelledError:
-                pass
+        tasks = [task for task in (self._listen_task, self._worker) if task is not None and not task.done()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def stop(self) -> None:
+        await self.stop_receiving()
         await self._http_client.aclose()
         logger.info("vk_teams_stopped")
 
@@ -113,9 +121,18 @@ class VkTeamsAdapter(BaseChatAdapter):
 
                 data = resp.json()
                 events = data.get("events", [])
-                for ev in events:
-                    self._last_event_id = ev.get("eventId", self._last_event_id)
-                    await self._handle_event(ev)
+                if events and self._cursor_store is not None:
+                    cursor = self._last_event_id
+                    pending = []
+                    for item in events:
+                        event_id = int(item.get("eventId", 0))
+                        cursor = max(cursor, event_id)
+                        parsed = self._parse_event(item)
+                        if parsed is not None:
+                            pending.append((event_id, parsed))
+                    if cursor > self._last_event_id:
+                        await self._cursor_store.accept(cursor, pending)
+                        self._last_event_id = cursor
 
             except asyncio.CancelledError:
                 break
@@ -123,13 +140,13 @@ class VkTeamsAdapter(BaseChatAdapter):
                 logger.error("vk_teams_poll_exception", error=str(e))
                 await asyncio.sleep(3)
 
-    async def _handle_event(self, event_data: dict[str, Any]) -> None:
+    def _parse_event(self, event_data: dict) -> ChannelEvent | None:
         """Process a single event from VK Teams."""
         ev_type = event_data.get("type")
         payload = event_data.get("payload", {})
 
         if ev_type != "newMessage":
-            return
+            return None
 
         sender = payload.get("from", {})
         sender_id = str(sender.get("userId") or "")
@@ -140,7 +157,7 @@ class VkTeamsAdapter(BaseChatAdapter):
 
         # Ignore bot's own messages
         if sender_id and sender_id == self._bot_user_id:
-            return
+            return None
 
         # Check for files / parts
         parts = payload.get("parts", [])
@@ -162,8 +179,7 @@ class VkTeamsAdapter(BaseChatAdapter):
             root_id=root_id,
         )
 
-        if self._on_message:
-            fire_and_forget(self._on_message(channel_event), name="vk-teams-on-message")
+        return channel_event
 
     async def send_reply(self, channel_id: str, message: str, root_id: str = "") -> str:
         """Send a reply to a VK Teams chat."""
@@ -206,8 +222,10 @@ class VkTeamsAdapter(BaseChatAdapter):
                 params=params,
             )
             resp.raise_for_status()
-        except Exception as e:
-            logger.debug("vk_teams_update_error", error=str(e), post_id=post_id)
+            if not resp.json().get("ok"):
+                raise RuntimeError("Edit rejected")
+        except Exception:
+            raise RuntimeError("vk_teams message edit failed") from None
 
     async def send_typing(self, channel_id: str, parent_id: str = "") -> None:
         """Send typing action to VK Teams chat."""
@@ -231,12 +249,9 @@ class VkTeamsAdapter(BaseChatAdapter):
         file_ids_or_paths: list[str],
         root_id: str = "",
     ) -> str:
-        """Send post with file attachments to VK Teams."""
-        text = message
         if file_ids_or_paths:
-            file_notes = "\n".join([f"📎 Attachment: {p}" for p in file_ids_or_paths])
-            text = f"{text}\n\n{file_notes}" if text else file_notes
-        return await self.send_reply(channel_id=channel_id, message=text, root_id=root_id)
+            message = (message + "\n⚠️ File uploads are not supported in this chat.").strip()
+        return await self.send_reply(channel_id=channel_id, message=message, root_id=root_id)
 
     async def get_or_create_dm_channel(self, user_id: str) -> str:
         """In VK Teams, the user's userId is their direct chatId."""

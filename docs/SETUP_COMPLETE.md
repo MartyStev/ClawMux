@@ -5,14 +5,14 @@
 Your ClawMux setup is now fully operational! Here's what was configured:
 
 ### Services Running
-- **Mattermost**: http://localhost:8065 (admin@example.com / admin123)
+- **Mattermost**: http://localhost:8065
 - **PostgreSQL**: localhost:5432
 - **OpenClaw Mock**: ws://localhost:18789
 - **ClawMux API**: http://localhost:8060
 
 ### User Configuration
-- **External User ID (Mattermost)**: `<mattermost_user_id>`
-- **Bot Token**: `<mattermost_bot_token>`
+- Replace `<mattermost_user_id>` below with your Mattermost user ID.
+- Set `MATTERMOST_TOKEN` in your local `.env` file.
 - **Status**: ✅ Connected and routing messages
 
 ## Testing
@@ -34,13 +34,15 @@ curl http://localhost:8060/health | jq
 
 ## API Endpoints
 
+Set `API_TOKEN` in your shell to the value configured for ClawMux.
+
 ### POST /api/v1/trigger
 Send a message from Mattermost to OpenClaw (fire-and-forget).
 
 ```bash
 curl -X POST http://localhost:8060/api/v1/trigger \
   -H "Content-Type: application/json" \
-  -H "X-Api-Token: change-me-to-a-strong-secret" \
+  -H "X-Api-Token: ${API_TOKEN:?Set API_TOKEN in your shell}" \
   -d '{
     "external_user_id": "<mattermost_user_id>",
     "provider": "mattermost",
@@ -55,7 +57,7 @@ Send a system notification to the user.
 ```bash
 curl -X POST http://localhost:8060/api/v1/notify \
   -H "Content-Type: application/json" \
-  -H "X-Api-Token: change-me-to-a-strong-secret" \
+  -H "X-Api-Token: ${API_TOKEN:?Set API_TOKEN in your shell}" \
   -d '{
     "external_user_id": "<mattermost_user_id>",
     "provider": "mattermost",
@@ -72,7 +74,7 @@ Update the database with your actual OpenClaw instance:
 docker compose exec -T postgres psql -U router -d ws_router << 'EOF'
 UPDATE instance 
 SET instance_url = 'ws://your-openclaw-host:port'
-WHERE instance_uuid = '00000000-0000-4000-8000-000000000001';
+WHERE instance_uuid = '<your_instance_uuid>';
 EOF
 
 docker compose restart clawmux

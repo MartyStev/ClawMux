@@ -5,7 +5,7 @@ import asyncio
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool
 from sqlalchemy.sql.functions import now
 
 
@@ -15,14 +15,16 @@ def _compile_now_sqlite(element, compiler, **kw):  # noqa: ANN001, ARG001
 
 
 @pytest.fixture()
-def sqlite_db(monkeypatch):
+def sqlite_db(monkeypatch, tmp_path):
     import src.services.mapping as mapping_module
     from src.core.models import Base
 
     engine = create_async_engine(
-        "sqlite+aiosqlite://",
-        poolclass=StaticPool,
-        connect_args={"check_same_thread": False},
+        # Concurrent sessions must not share one transaction. With an in-memory
+        # StaticPool, closing a reader can roll back another session's writes.
+        f"sqlite+aiosqlite:///{tmp_path}/test.db",
+        poolclass=NullPool,
+        connect_args={"timeout": 10},
     )
 
     async def _create() -> None:
@@ -32,5 +34,8 @@ def sqlite_db(monkeypatch):
     asyncio.run(_create())
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     monkeypatch.setattr(mapping_module, "async_session_factory", factory)
+    import src.services.poll_cursor as poll_cursor_module
+
+    monkeypatch.setattr(poll_cursor_module, "async_session_factory", factory)
     yield factory
     asyncio.run(engine.dispose())

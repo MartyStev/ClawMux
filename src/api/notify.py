@@ -6,13 +6,12 @@ POST /api/v1/notify
 Send a system message directly to a user in Mattermost.
 """
 
-import secrets
-
 import structlog
-from fastapi import APIRouter, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
-from src.core.config import settings
+from src.api.auth import require_api_token
+from src.api.validation import ExternalUserId, MessageText, ProviderName
 from src.services.mapping import (
     DEFAULT_PROVIDER,
     InstanceNotFoundError,
@@ -29,31 +28,24 @@ router = APIRouter(prefix="/api/v1", tags=["control-plane"])
 
 
 class NotifyRequest(BaseModel):
-    external_user_id: str
-    provider: str = DEFAULT_PROVIDER
-    text: str
+    external_user_id: ExternalUserId
+    provider: ProviderName = DEFAULT_PROVIDER
+    text: MessageText
 
 
 class NotifyResponse(BaseModel):
     status: str
 
 
-@router.post("/notify", response_model=NotifyResponse)
+@router.post("/notify", response_model=NotifyResponse, dependencies=[Depends(require_api_token)])
 async def notify(
     req: NotifyRequest,
     request: Request,
-    x_api_token: str = Header(..., alias="x-api-token"),
 ) -> NotifyResponse:
     """
     Send a system notification directly to a user in Mattermost.
     Finds the user's identity by external_user_id + provider.
     """
-    if not settings.api_token or not secrets.compare_digest(x_api_token, settings.api_token):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing API token",
-        )
-
     provider = req.provider.strip().lower()
     log = logger.bind(external_user_id=req.external_user_id, provider=provider)
 
@@ -83,6 +75,7 @@ async def notify(
     fire_and_forget(
         app_router.handle_proactive(
             user_id=provider_user_id,
+            external_user_id=req.external_user_id,
             text=req.text,
             provider=provider,
         ),

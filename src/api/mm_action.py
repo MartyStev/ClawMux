@@ -7,12 +7,11 @@ to receive button clicks from Mattermost and securely proxy them to the
 internal tools-server for database updates and agent triggering.
 """
 
-import secrets
-
 import httpx
 import structlog
-from fastapi import APIRouter, Header, HTTPException, Request, status
+from fastapi import APIRouter, Header, HTTPException, Request
 
+from src.api.auth import ensure_not_throttled, reject_credentials, secrets_match
 from src.core.config import settings
 
 logger = structlog.get_logger(__name__)
@@ -33,21 +32,18 @@ async def proxy_mm_action(
     URL registered in Mattermost. Empty secret config = endpoint disabled.
     """
     provided = x_mm_action_secret or request.query_params.get("secret", "")
-    if (
-        not settings.mm_action_shared_secret
-        or not provided
-        or not secrets.compare_digest(provided, settings.mm_action_shared_secret)
-    ):
+    ensure_not_throttled(request)
+    if not secrets_match(provided, settings.mm_action_shared_secret):
         logger.warning("mm_action_unauthorized")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing action secret",
-        )
+        raise reject_credentials(request, "Invalid or missing action secret")
 
     try:
         payload = await request.json()
     except Exception as e:
         raise HTTPException(status_code=400, detail="Invalid JSON") from e
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("context", {}), dict):
+        raise HTTPException(status_code=400, detail="Invalid payload")
 
     context = payload.get("context", {})
     logger.info("proxy_mm_action", task_id=context.get("task_id"), action=context.get("action"))

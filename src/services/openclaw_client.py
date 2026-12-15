@@ -28,6 +28,7 @@ import os
 import re
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -129,7 +130,7 @@ class OpenClawClient:
         self,
         instance_url: str,
         credentials: DeviceCredentials,
-        on_proactive: Callable[[str], Awaitable[None]] | None = None,
+        on_proactive: Callable[..., Awaitable[None]] | None = None,
     ):
         self.instance_url = instance_url
         self.credentials = credentials
@@ -146,7 +147,10 @@ class OpenClawClient:
         # Future resolves to (text, media_paths) tuple
         self._pending_future: asyncio.Future[tuple[str, list[str]]] | None = None
         self._pending_future_msg_id: str | None = None
-        self._timed_out_msg_id: str | None = None
+        self._active_session = ""
+        self._active_run = ""
+        # Retain routing for late finals and suppress duplicate completions on persistent sockets.
+        self._recent_runs: OrderedDict[str, tuple[str, str, str]] = OrderedDict()
         self._active_on_stream: Callable[[str], Awaitable[None]] | None = None
 
         # Workaround for OpenClaw Gateway normalizer bug (strips zeroes like "13 480 000" -> "13 480 0")
@@ -180,6 +184,22 @@ class OpenClawClient:
             and self._listen_task is not None
             and not self._listen_task.done()
         )
+
+    async def wait_closed(self, timeout: float) -> bool:
+        """Wait up to *timeout* seconds for the listen loop to end; True once it has ended."""
+        task = self._listen_task
+        if task is None or task.done():
+            return True
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        return bool(done)
+
+    @property
+    def listen_error(self) -> BaseException | None:
+        """Exception that ended the listen loop, if it ended with one."""
+        task = self._listen_task
+        if task is not None and task.done() and not task.cancelled():
+            return task.exception()
+        return None
 
     async def connect(self) -> None:
         """
@@ -302,6 +322,7 @@ class OpenClawClient:
         session_key: str = "agent:main:main",
         on_stream: Callable[[str], Awaitable[None]] | None = None,
         idempotency_key: str | None = None,
+        reply_channel: str = "",
     ) -> tuple[str, list[str]]:
         """
         Send a chat message. Returns a tuple of (response_text, media_paths).
@@ -323,6 +344,10 @@ class OpenClawClient:
             msg_id = str(uuid.uuid4())
             idempotency_key = idempotency_key or str(uuid.uuid4())
             self._active_msg_id = msg_id
+            self._active_session = session_key
+            self._active_run = idempotency_key
+            self._recent_runs.pop(idempotency_key, None)
+            timed_out = False
             # Fresh Future per request — prevents stale responses from a
             # previous timed-out call from being delivered to this call.
             self._pending_future = asyncio.get_running_loop().create_future()
@@ -364,12 +389,7 @@ class OpenClawClient:
 
             except TimeoutError:
                 self._log.warning("send_timeout", msg_id=msg_id)
-                # Do NOT clear _pending_future here — leave it with the timed-out msg_id
-                # so that _route_completed_message can detect this as a stale response
-                # and deliver it via the proactive callback instead of losing it.
-                # The future itself is cleared only in the finally block AFTER we've
-                # recorded the timed-out msg_id for late-arrival detection.
-                self._timed_out_msg_id = msg_id
+                timed_out = True
                 return "[Timeout: OpenClaw did not respond within the allotted time]", []
             except OpenClawConnectionError:
                 # WS dropped mid-request (listen_loop set exception on the future).
@@ -377,6 +397,11 @@ class OpenClawClient:
                 self._log.warning("send_disconnect_mid_request", msg_id=msg_id)
                 raise
             finally:
+                self._recent_runs[self._active_run] = (msg_id, session_key, reply_channel if timed_out else "")
+                self._recent_runs.move_to_end(self._active_run)
+                while len(self._recent_runs) > 256:
+                    self._recent_runs.popitem(last=False)
+                self._active_session = self._active_run = ""
                 self._active_msg_id = None
                 self._pending_future = None
                 self._pending_future_msg_id = None
@@ -468,6 +493,11 @@ class OpenClawClient:
 
         # Acknowledgement of chat.send (type=res)
         if msg_type == "res":
+            if parsed.get("id") != self._active_msg_id:
+                return
+            if parsed.get("ok") and run_id:
+                self._active_run = run_id
+                self._recent_runs.pop(run_id, None)
             if not parsed.get("ok"):
                 error = parsed.get("error", "unknown")
                 self._log.error("chat_send_rejected", error=error)
@@ -477,6 +507,26 @@ class OpenClawClient:
                 self._pending_future = None
                 self._pending_future_msg_id = None
             return
+
+        msg_id = self._active_msg_id
+        if event in ("agent", "chat"):
+            previous = self._recent_runs.get(run_id)
+            if previous:
+                msg_id, original_session, destination = previous
+                if not destination or event != "chat" or state != "final":
+                    return
+            elif msg_id:
+                original_session = self._active_session
+                if run_id != self._active_run:
+                    return
+            else:
+                original_session = ""
+                msg_id = f"proactive:{run_id or session_key}"
+            # Gateway may qualify the supplied key with agent:<name>:.
+            if original_session and session_key and session_key != original_session:
+                parts = session_key.split(":", 2)
+                if len(parts) != 3 or parts[0] != "agent" or parts[2] != original_session:
+                    return
 
         # Track raw uncorrupted text from the background agent stream
         if event == "agent":
@@ -536,6 +586,7 @@ class OpenClawClient:
                                 self._pending_future is not None
                                 and not self._pending_future.done()
                                 and self._pending_future_msg_id == _captured_msg_id
+                                and not self._aggregator.has_pending(_captured_msg_id)
                             ):
                                 self._log.warning(
                                     "agent_lifecycle_end_fallback_fired",
@@ -556,7 +607,7 @@ class OpenClawClient:
             payload_dict = payload if isinstance(payload, dict) else {}
             text = self._extract_text(payload_dict)
             seq = payload_dict.get("seq", 0)
-            msg_id = self._active_msg_id or "proactive"
+            assert msg_id is not None
             run_id = payload_dict.get("runId", "")
 
             # OPENCLAW BUG WORKAROUND:
@@ -686,35 +737,20 @@ class OpenClawClient:
             timed-out yet.
           - The on_proactive callback for proactive or post-timeout responses.
         """
-        timed_out_msg_id = self._timed_out_msg_id
-
-        if (
-            self._pending_future is not None
-            and not self._pending_future.done()
-            and self._pending_future_msg_id == msg.msg_id
-            and timed_out_msg_id != self._pending_future_msg_id
-        ):
-            self._log.info(
-                "routing_aggregated_to_request",
-                msg_id=msg.msg_id,
-                seq=msg.seq,
-                text_len=len(msg.text),
-                media_paths_count=len(msg.media_paths),
-            )
-            self._pending_future.set_result((msg.text, msg.media_paths))
-        else:
-            # No active request, mismatched msg_id, or late post-timeout response.
-            reason = "late_timeout_response" if timed_out_msg_id == msg.msg_id else "proactive_unsolicited"
-            self._log.info(
-                reason,
-                msg_id=msg.msg_id,
-                seq=msg.seq,
-                text_len=len(msg.text),
-            )
-            if timed_out_msg_id == msg.msg_id:
-                self._timed_out_msg_id = None  # clear after handling
-            if self._on_proactive and msg.text:
-                self._fire_and_log(self._on_proactive(msg.text), task_name="proactive_unsolicited")
+        if self._pending_future_msg_id == msg.msg_id and self._pending_future is not None:
+            if not self._pending_future.done():
+                self._pending_future.set_result((msg.text, msg.media_paths))
+            return
+        if not self._on_proactive or not msg.text:
+            return
+        if msg.msg_id.startswith("proactive:"):
+            self._fire_and_log(self._on_proactive(msg.text), task_name="proactive_unsolicited")
+            return
+        for run, (request, session, channel) in self._recent_runs.items():
+            if request == msg.msg_id and channel:
+                self._recent_runs[run] = (request, session, "")
+                self._fire_and_log(self._on_proactive(msg.text, channel), task_name="late_response")
+                return
 
     @staticmethod
     def _extract_text(payload: dict) -> str:

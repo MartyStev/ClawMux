@@ -8,13 +8,11 @@ Used by external deployment scripts or admin operations after updating DB mappin
 Authentication: `X-Api-Token` header.
 """
 
-import secrets
-
 import structlog
-from fastapi import APIRouter, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
-from src.core.config import settings
+from src.api.auth import require_api_token
 
 logger = structlog.get_logger(__name__)
 
@@ -26,20 +24,13 @@ class ReloadMappingResponse(BaseModel):
     message: str
 
 
-@router.post("/mappings/reload", response_model=ReloadMappingResponse)
+@router.post("/mappings/reload", response_model=ReloadMappingResponse, dependencies=[Depends(require_api_token)])
 async def reload_mappings(
     request: Request,
-    x_api_token: str = Header(..., alias="x-api-token"),
 ) -> ReloadMappingResponse:
     """
     Invalidate in-memory mapping caches.
     """
-    if not settings.api_token or not secrets.compare_digest(x_api_token, settings.api_token):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing API token",
-        )
-
     mapping = getattr(request.app.state, "mapping", None)
     if mapping is not None:
         version = await mapping.reload_cache_version()

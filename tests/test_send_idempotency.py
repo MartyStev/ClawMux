@@ -113,7 +113,9 @@ class _FlakyClient:
         self.closed = True
         self.is_connected = False
 
-    async def send_message(self, message, session_key="agent:main:main", on_stream=None, idempotency_key=None):
+    async def send_message(
+        self, message, session_key="agent:main:main", on_stream=None, idempotency_key=None, reply_channel=""
+    ):
         self.attempt_keys.append(idempotency_key)
         self.concurrent_now += 1
         self.max_concurrent = max(self.max_concurrent, self.concurrent_now)

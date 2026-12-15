@@ -35,4 +35,7 @@ WHERE user_id = :'app_user_id'
 INSERT INTO user_instance (instance_uuid, user_id)
 VALUES (:'instance_uuid', :'app_user_id');
 
+INSERT INTO mapping_state (id, version) VALUES (1, 1)
+ON CONFLICT (id) DO UPDATE SET version = mapping_state.version + 1, updated_at = NOW();
+
 COMMIT;

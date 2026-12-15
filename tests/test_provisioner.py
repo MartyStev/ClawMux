@@ -3,13 +3,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from src.core.config import settings
-from src.services.mapping import DeviceCredentials, InstanceInfo
+from src.services.mapping import DeviceCredentials, InstanceInfo, InstanceNotFoundError
 from src.services.provisioner import InstanceProvisioner
 
 
 @pytest.mark.anyio
 async def test_provision_mock_driver():
     mapping = MagicMock()
+    mapping.get_instance_by_identity = AsyncMock(side_effect=InstanceNotFoundError("unmapped"))
     mapping.bind_user_instance = AsyncMock(
         return_value=InstanceInfo(
             instance_url="ws://localhost:18789/ws",
@@ -37,6 +38,7 @@ async def test_provision_mock_driver():
 )
 async def test_provision_webhook_driver(returned_role, expected_role, workspace_seeded):
     mapping = MagicMock()
+    mapping.get_instance_by_identity = AsyncMock(side_effect=InstanceNotFoundError("unmapped"))
     mapping.bind_user_instance = AsyncMock(
         return_value=InstanceInfo(
             instance_url="ws://spawned-host:18789/ws",

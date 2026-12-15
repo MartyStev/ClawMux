@@ -14,14 +14,14 @@ The router looks up the DB row by (`external_user_id`, `provider`) and resolves
 the provider-specific `user_id` used to connect to the target OpenClaw instance.
 """
 
-import secrets
 import uuid
 
 import structlog
-from fastapi import APIRouter, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 
-from src.core.config import settings
+from src.api.auth import require_api_token
+from src.api.validation import ExternalUserId, MessageText, ProviderName, SessionKey
 from src.services.mapping import (
     DEFAULT_PROVIDER,
     InstanceNotFoundError,
@@ -38,10 +38,10 @@ router = APIRouter(prefix="/api/v1", tags=["control-plane"])
 
 
 class TriggerRequest(BaseModel):
-    external_user_id: str
-    provider: str = DEFAULT_PROVIDER
-    text: str
-    session_key: str | None = None  # default: "agent:main:main"
+    external_user_id: ExternalUserId
+    provider: ProviderName = DEFAULT_PROVIDER
+    text: MessageText
+    session_key: SessionKey | None = None  # default: "agent:main:main"
 
 
 class TriggerResponse(BaseModel):
@@ -52,11 +52,10 @@ class TriggerResponse(BaseModel):
 # ── Endpoint ─────────────────────────────────────────────────────
 
 
-@router.post("/trigger", response_model=TriggerResponse)
+@router.post("/trigger", response_model=TriggerResponse, dependencies=[Depends(require_api_token)])
 async def trigger(
     req: TriggerRequest,
     request: Request,
-    x_api_token: str = Header(..., alias="x-api-token"),
 ) -> TriggerResponse:
     """
     Send a task to a user in OpenClaw (fire-and-forget).
@@ -67,13 +66,6 @@ async def trigger(
     - OpenClaw processes the task and replies to the user.
     - Requires an `X-Api-Token` header.
     """
-    # ── Auth ──────────────────────────────────────────────────────
-    if not settings.api_token or not secrets.compare_digest(x_api_token, settings.api_token):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing API token",
-        )
-
     mapping = request.app.state.mapping
 
     request_id = str(uuid.uuid4())
@@ -114,6 +106,7 @@ async def trigger(
     fire_and_forget(
         app_router.trigger_message(
             user_id=provider_user_id,
+            external_user_id=req.external_user_id,
             info=info,
             text=req.text,
             session_key=req.session_key,

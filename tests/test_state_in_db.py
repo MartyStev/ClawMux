@@ -109,8 +109,9 @@ def test_get_or_create_channel_falls_back_to_dm_and_persists(sqlite_db):
 # ── mapping_state versioned cache ───────────────────────────────────
 
 
-def test_rebind_bumps_version_and_evicts_other_replica_cache(sqlite_db):
+def test_rebind_bumps_version_and_evicts_other_replica_cache(sqlite_db, monkeypatch):
     """s1 and s2 simulate two ClawMux replicas sharing one database."""
+    monkeypatch.setattr(settings, "mapping_version_ttl_sec", 0.0)  # immediate cross-replica visibility
     s1 = MappingStorage()
     s2 = MappingStorage()
 
@@ -188,3 +189,21 @@ def test_reload_cache_version_drops_stale_entries(sqlite_db):
 
     assert key not in storage._identity_cache
     assert current >= 1
+
+
+@pytest.mark.anyio
+async def test_manual_reload_refreshes_direct_edits_on_both_replicas(sqlite_db, monkeypatch):
+    from sqlalchemy import update
+
+    from src.core.models import Instance
+
+    monkeypatch.setattr(settings, "mapping_version_ttl_sec", 0)
+    first, second = MappingStorage(), MappingStorage()
+    await _bind(first, "u", "11111111-1111-1111-1111-111111111111", "old")
+    await first.get_instance_by_identity("telegram", "u")
+    await second.get_instance_by_external_id("telegram:u", "telegram")
+    async with sqlite_db() as session, session.begin():
+        await session.execute(update(Instance).values(instance_url="ws://new/ws"))
+    await first.reload_cache_version()
+    assert (await first.get_instance_by_identity("telegram", "u")).instance_url == "ws://new/ws"
+    assert (await second.get_instance_by_external_id("telegram:u", "telegram"))[1].instance_url == "ws://new/ws"

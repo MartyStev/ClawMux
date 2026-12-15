@@ -82,7 +82,7 @@ Sends a system notification directly to a user.
 
 ```bash
 curl -X POST http://localhost:8060/api/v1/trigger \
-  -H "X-Api-Token: change-me-to-a-strong-secret" \
+  -H "X-Api-Token: ${API_TOKEN:?Set API_TOKEN in your shell}" \
   -H "Content-Type: application/json" \
   -d '{"external_user_id":"user-ext-123","provider":"mattermost","text":"Create a report"}'
 ```

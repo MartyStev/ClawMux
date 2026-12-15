@@ -9,13 +9,23 @@ Drivers supported:
 
 import asyncio
 import uuid
-from urllib.parse import urlparse
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 
 import httpx
 import structlog
 
 from src.core.config import settings
-from src.services.mapping import DeviceCredentials, InstanceInfo, MappingStorage
+from src.services.instance_target import InstanceTargetError, validate_instance_url
+from src.services.mapping import (
+    DeviceCredentials,
+    InstanceInfo,
+    InstanceNotFoundError,
+    MappingStorage,
+    ProvisionCapacityError,
+    canonical_user_id,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -39,17 +49,29 @@ def _validate_provisioned_target(instance_uuid: str, instance_url: str) -> None:
     except ValueError as e:
         raise ProvisioningError(f"Provisioning returned invalid instance_uuid: {instance_uuid!r}") from e
 
-    parsed = urlparse(instance_url)
-    if parsed.scheme not in ("ws", "wss"):
-        raise ProvisioningError(f"Instance URL scheme not allowed: {parsed.scheme!r} (expected ws/wss)")
-    if not parsed.hostname:
-        raise ProvisioningError("Instance URL has no host component")
+    try:
+        validate_instance_url(instance_url)
+    except InstanceTargetError as e:
+        raise ProvisioningError(str(e)) from e
 
-    allowed = {h.strip().lower() for h in settings.provisioning_allowed_instance_hosts.split(",") if h.strip()}
-    if allowed and parsed.hostname.lower() not in allowed:
-        raise ProvisioningError(
-            f"Instance URL host {parsed.hostname!r} is not in the PROVISIONING_ALLOWED_INSTANCE_HOSTS allowlist"
-        )
+
+def is_provisioning_allowed(provider: str, user_id: str) -> bool:
+    """PROVISIONING_ALLOWLIST: comma-separated 'provider:user_id' or 'provider:*'; empty = everyone."""
+    entries = [e.strip() for e in settings.provisioning_allowlist.split(",") if e.strip()]
+    if not entries:
+        return True
+    provider = provider.strip().lower()
+    for entry in entries:
+        entry_provider, _, entry_user = entry.partition(":")
+        if entry_provider.strip().lower() == provider and entry_user.strip() in ("*", user_id):
+            return True
+    return False
+
+
+@dataclass
+class _IdentityLock:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0
 
 
 class InstanceProvisioner:
@@ -59,6 +81,19 @@ class InstanceProvisioner:
 
     def __init__(self, mapping: MappingStorage) -> None:
         self.mapping = mapping
+        self._identity_locks: dict[str, _IdentityLock] = {}
+
+    @asynccontextmanager
+    async def _identity_lock(self, key: str) -> AsyncIterator[None]:
+        entry = self._identity_locks.setdefault(key, _IdentityLock())
+        entry.users += 1
+        try:
+            async with entry.lock:
+                yield
+        finally:
+            entry.users -= 1
+            if entry.users == 0:
+                self._identity_locks.pop(key, None)
 
     async def provision_instance(
         self,
@@ -67,7 +102,40 @@ class InstanceProvisioner:
     ) -> InstanceInfo:
         """
         Auto-provision an OpenClaw instance for an unmapped user and record in DB.
+
+        Calls for the same identity are serialized in this process and re-check the
+        mapping once they hold the lock, so a burst of first messages spawns a
+        single container instead of one per message.
         """
+        provider = provider.strip().lower()
+        try:
+            key = canonical_user_id(provider, user_id)
+        except ValueError as exc:
+            raise ProvisioningError("Invalid provisioning identity") from exc
+        async with self._identity_lock(key):
+            try:
+                return await self.mapping.get_instance_by_identity(provider, user_id, fresh=True)
+            except InstanceNotFoundError:
+                pass
+            try:
+                async with self.mapping.reserve_provisioning(key, settings.provisioning_max_instances) as owner:
+                    try:
+                        return await self.mapping.get_instance_by_identity(provider, user_id, fresh=True)
+                    except InstanceNotFoundError:
+                        return await self._provision_unlocked(provider, user_id, owner)
+            except ProvisionCapacityError as exc:
+                # The last slot may have been used by a replica provisioning this same user.
+                try:
+                    return await self.mapping.get_instance_by_identity(provider, user_id, fresh=True)
+                except InstanceNotFoundError:
+                    raise ProvisioningError(str(exc)) from exc
+
+    async def _provision_unlocked(
+        self,
+        provider: str,
+        user_id: str,
+        owner: str,
+    ) -> InstanceInfo:
         logger.info(
             "auto_provisioning_started",
             provider=provider,
@@ -106,6 +174,7 @@ class InstanceProvisioner:
             instance_url=info.instance_url,
             credentials=info.credentials,
             role=role or "user",
+            reservation=owner,
         )
 
     async def _provision_mock(
@@ -136,14 +205,18 @@ class InstanceProvisioner:
         if not settings.provisioning_webhook_url:
             raise ProvisioningError("PROVISIONING_WEBHOOK_URL is not configured")
 
-        headers = {"Content-Type": "application/json"}
+        identity = canonical_user_id(provider, user_id)
+        headers = {
+            "Content-Type": "application/json",
+            "Idempotency-Key": str(uuid.uuid5(uuid.NAMESPACE_URL, f"clawmux:provision:{identity}")),
+        }
         if settings.provisioning_webhook_token:
             headers["Authorization"] = f"Bearer {settings.provisioning_webhook_token}"
 
         payload = {
             "provider": provider,
             "provider_user_id": user_id,
-            "app_user_id": f"{provider}:{user_id}",
+            "app_user_id": identity,
         }
 
         try:
@@ -196,8 +269,7 @@ class InstanceProvisioner:
 
         template_dir = settings.workspace_template_path
         if not os.path.exists(template_dir):
-            logger.warning("workspace_template_dir_not_found", template_dir=template_dir)
-            return
+            raise ProvisioningError("Workspace template directory is missing")
 
         dest_dir = os.path.join(settings.workspace_base_path, instance_uuid, "workspace")
         try:
@@ -230,3 +302,4 @@ class InstanceProvisioner:
             logger.info("workspace_template_seeded", instance_uuid=instance_uuid, dest_dir=dest_dir)
         except Exception as e:
             logger.error("workspace_template_seed_failed", instance_uuid=instance_uuid, error=str(e))
+            raise ProvisioningError("Could not initialize the workspace template") from e

@@ -37,7 +37,7 @@ export OPENCLAW_IMAGE=your-registry/openclaw:tag
 
 ### Step 2: Start Docker Services
 ```bash
-cd /path/to/ClawMux
+# Run from the ClawMux repository root.
 docker compose down --remove-orphans
 docker compose -f docker-compose.prod.yml up -d --build
 ```
@@ -48,11 +48,11 @@ docker compose -f docker-compose.prod.yml up -d --build
 For real OpenClaw, you must register full instance credentials in `ws_router.instance` (not only `instance_url`):
 
 ```bash
-# Example UUID already used in this stack:
-OPENCLAW_INSTANCE_UUID="00000000-0000-4000-8000-000000000001"
+read -r -p "OpenClaw instance UUID: " OPENCLAW_INSTANCE_UUID
 
 # Gateway token from /home/node/.openclaw/openclaw.json inside the openclaw container
-GATEWAY_TOKEN="test-gateway-token-001"
+read -r -s -p "Gateway token: " GATEWAY_TOKEN
+echo
 
 scripts/register_real_openclaw_instance.sh \
   --instance-uuid "$OPENCLAW_INSTANCE_UUID" \

@@ -7,11 +7,14 @@ Receives incoming activities from Azure Bot Service / Bot Framework Connector
 and forwards them to the multi-channel Router.
 """
 
+import asyncio
+
 import structlog
 from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 
 from src.services.chat_adapter import ChannelEvent
-from src.services.teams import TeamsAdapter
+from src.services.teams import TeamsAdapter, parse_incoming_attachments
 from src.services.teams_auth import TeamsAuthError, is_allowed_service_url, verify_inbound_token
 from src.utils.tasks import fire_and_forget
 
@@ -26,8 +29,9 @@ async def teams_webhook_messages(request: Request) -> Response:
     Receive activities from Azure Bot Framework.
     """
     # ── Verify Bot Framework JWT (signature / aud / iss / exp) ──────
+    # Blocking: PyJWKClient fetches the JWKS over urllib, so keep it off the loop.
     try:
-        verify_inbound_token(request.headers.get("authorization"))
+        await asyncio.to_thread(verify_inbound_token, request.headers.get("authorization"))
     except TeamsAuthError as e:
         logger.warning("teams_webhook_unauthorized", error=str(e))
         raise HTTPException(status_code=401, detail="Unauthorized activity") from e
@@ -38,6 +42,22 @@ async def teams_webhook_messages(request: Request) -> Response:
         return Response(status_code=400)
 
     activity_type = activity.get("type")
+
+    # ── File consent: user accepted/declined an outbound upload request ──
+    if activity_type == "invoke" and activity.get("name") == "fileConsent/invoke":
+        registry = getattr(request.app.state, "registry", None)
+        adapter = registry.get("teams") if registry else None
+        conversation_id = str((activity.get("conversation") or {}).get("id") or "")
+        value = activity.get("value") if isinstance(activity.get("value"), dict) else {}
+        if isinstance(adapter, TeamsAdapter) and conversation_id:
+            # Upload to OneDrive can take seconds — answer the invoke with 200
+            # right away and finish the flow in the background.
+            fire_and_forget(
+                adapter.handle_file_consent(value, conversation_id),
+                name=f"teams-consent-{conversation_id[:16]}",
+            )
+        return JSONResponse(status_code=200, content={})
+
     if activity_type != "message":
         # Accept other activity types (ping, conversationUpdate) with 200 OK
         return Response(status_code=200)
@@ -51,7 +71,8 @@ async def teams_webhook_messages(request: Request) -> Response:
     reply_to_id = str(activity.get("replyToId") or "")
     service_url = str(activity.get("serviceUrl") or "")
 
-    if not user_id or not conversation_id or not text:
+    attachments = parse_incoming_attachments(activity)
+    if not user_id or not conversation_id or not (text or attachments):
         return Response(status_code=200)
 
     # ── Anti-SSRF: only trusted Bot Framework hosts may receive our Bearer token ──
@@ -78,9 +99,8 @@ async def teams_webhook_messages(request: Request) -> Response:
         msg_id=msg_id,
     )
 
-    # Check for attachments
-    attachments = activity.get("attachments", [])
-    file_ids = [str(a.get("name", i)) for i, a in enumerate(attachments)]
+    # Structured file attachments (downloadUrl / connector id), cards excluded.
+    file_ids = [str(a.get("id") or a.get("name") or i) for i, a in enumerate(attachments)]
 
     event = ChannelEvent(
         provider="teams",
@@ -90,6 +110,7 @@ async def teams_webhook_messages(request: Request) -> Response:
         post_id=msg_id,
         file_ids=file_ids,
         root_id=reply_to_id,
+        attachments=attachments,
     )
 
     router_instance = getattr(request.app.state, "router", None)

@@ -205,7 +205,7 @@ class ClawAggregator:
         if not finals:
             return None
 
-        valid = [m for m in finals if is_valid_text(m.text)]
+        valid = [m for m in finals if m.media_paths or is_valid_text(m.text)]
         if valid:
             return max(valid, key=lambda m: m.seq)
 
@@ -227,6 +227,9 @@ class ClawAggregator:
             seqs=[m.seq for m in finals],
         )
         return None
+
+    def has_pending(self, msg_id: str) -> bool:
+        return msg_id in self._buffers
 
     def cancel_all(self) -> None:
         """Cancel all pending debounce timers (call on shutdown)."""

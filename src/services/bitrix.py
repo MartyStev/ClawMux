@@ -88,8 +88,10 @@ class BitrixAdapter(BaseChatAdapter):
         try:
             resp = await self._http_client.post(url, json=payload)
             resp.raise_for_status()
-        except httpx.HTTPError as e:
-            logger.warning("bitrix_update_reply_warning", post_id=post_id, error=str(e))
+            if resp.json().get("error"):
+                raise RuntimeError("Edit rejected")
+        except Exception:
+            raise RuntimeError("bitrix message edit failed") from None
 
     async def send_typing(self, channel_id: str, parent_id: str = "") -> None:
         """Start typing indicator in Bitrix24 chat."""
@@ -110,11 +112,9 @@ class BitrixAdapter(BaseChatAdapter):
         file_ids_or_paths: list[str],
         root_id: str = "",
     ) -> str:
-        """Send message (file links included in text for Bitrix)."""
-        # Append file references to message text
-        file_notes = "\n".join([f"📎 File: {f}" for f in file_ids_or_paths])
-        full_text = f"{message}\n\n{file_notes}" if message else file_notes
-        return await self.send_reply(channel_id, full_text, root_id=root_id)
+        if file_ids_or_paths:
+            message = (message + "\n⚠️ File uploads are not supported in this chat.").strip()
+        return await self.send_reply(channel_id=channel_id, message=message, root_id=root_id)
 
     async def get_or_create_dm_channel(self, user_id: str) -> str:
         """In Bitrix24, user ID directly addresses the DM dialog."""

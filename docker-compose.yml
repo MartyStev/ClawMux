@@ -21,7 +21,8 @@ services:
     environment:
       POSTGRES_DB: ws_router
       POSTGRES_USER: router
-      POSTGRES_PASSWORD: router
+      # Dev default only; docker-compose.prod.yml requires POSTGRES_PASSWORD
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-router}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U router -d ws_router"]
       interval: 5s
@@ -79,8 +80,11 @@ services:
     container_name: clawmux
     env_file: .env
     environment:
-      DATABASE_URL: postgresql+asyncpg://router:router@postgres:5432/ws_router
+      DATABASE_URL: postgresql+asyncpg://router:${POSTGRES_PASSWORD:-router}@postgres:5432/ws_router
       MATTERMOST_URL: http://mattermost:8065
+    # Dev quick start runs as root so a freshly created ./configs bind mount is writable.
+    # Set CLAWMUX_UID/CLAWMUX_GID (e.g. 10001) to run unprivileged like production.
+    user: "${CLAWMUX_UID:-0}:${CLAWMUX_GID:-0}"
     depends_on:
       postgres:
         condition: service_healthy

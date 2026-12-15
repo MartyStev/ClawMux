@@ -58,7 +58,7 @@ def make_client(mapping: FakeMapping, router: FakeRouter) -> TestClient:
 
 
 def test_trigger_dispatches_with_provider(monkeypatch) -> None:
-    monkeypatch.setattr("src.api.trigger.settings.api_token", "secret")
+    monkeypatch.setattr("src.core.config.settings.api_token", "secret")
     mapping = FakeMapping()
     router = FakeRouter()
     client = make_client(mapping, router)
@@ -79,7 +79,7 @@ def test_trigger_dispatches_with_provider(monkeypatch) -> None:
 
 
 def test_notify_rejects_unsupported_provider(monkeypatch) -> None:
-    monkeypatch.setattr("src.api.notify.settings.api_token", "secret")
+    monkeypatch.setattr("src.core.config.settings.api_token", "secret")
     mapping = FakeMapping(unsupported=True)
     router = FakeRouter()
     client = make_client(mapping, router)

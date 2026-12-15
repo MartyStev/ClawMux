@@ -66,6 +66,19 @@ if [ -z "$APP_USER_ID" ] || [ -z "$EXTERNAL_USER_ID" ] || [ -z "$PROVIDER_USER_I
   exit 1
 fi
 
+if ! printf '%s' "$INSTANCE_UUID" | grep -Eq '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'; then
+  echo "--instance-uuid must be a UUID." >&2
+  exit 1
+fi
+
+case "$PROVIDER" in
+  mattermost|telegram|bitrix|slack|vk_teams|teams) ;;
+  *)
+    echo "--provider must be one of: mattermost telegram bitrix slack vk_teams teams." >&2
+    exit 1
+    ;;
+esac
+
 if ! command -v docker >/dev/null 2>&1; then
   echo "docker is required." >&2
   exit 1

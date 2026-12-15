@@ -38,12 +38,16 @@ async def handle_connection(websocket):
             data = json.loads(raw)
             if data.get("method") == "chat.send":
                 msg_id = data["id"]
+                run_id = data["params"]["idempotencyKey"]
+                await websocket.send(
+                    json.dumps({"type": "res", "id": msg_id, "ok": True, "payload": {"runId": run_id}})
+                )
                 # Send chat.final
                 final = {
-                    "event": "chat.final",
+                    "event": "chat",
                     "payload": {
                         "sessionKey": data["params"]["sessionKey"],
-                        "runId": str(uuid.uuid4()),
+                        "runId": run_id,
                         "seq": 1,
                         "state": "final",
                         "text": f"Mock response to: {data['params']['message']}",

@@ -10,14 +10,14 @@
    - Provider: OpenAI-compatible API (/v1/chat/completions)
 
 ✅ System Services:
-   - Mattermost: http://localhost:8065 (admin@example.com / admin123)
+   - Mattermost: http://localhost:8065
    - ClawMux: http://localhost:8060
    - Mock OpenClaw: ws://localhost:18789
    - PostgreSQL: localhost:5432
 
 ✅ Your Configuration:
-   - Mattermost User ID: <mattermost_user_id>
-   - Bot Token: <mattermost_bot_token>
+   - Mattermost User ID: use your account ID in place of `<mattermost_user_id>` below.
+   - Set `MATTERMOST_TOKEN` in your local `.env` file.
    - Status: ✅ Connected and routing
 
 ## 🚀 NEXT STEP: Switch to Real OpenClaw
@@ -118,12 +118,12 @@ qwen/qwen3.5-9b (LLM)
 
 ## 🔧 API ENDPOINTS
 
-All endpoints require: `X-Api-Token: change-me-to-a-strong-secret`
+Set `API_TOKEN` in your shell to the value configured for ClawMux.
 
 ### POST /api/v1/trigger
 ```bash
 curl -X POST http://localhost:8060/api/v1/trigger \
-  -H "X-Api-Token: change-me-to-a-strong-secret" \
+  -H "X-Api-Token: ${API_TOKEN:?Set API_TOKEN in your shell}" \
   -H "Content-Type: application/json" \
   -d '{
     "external_user_id": "<mattermost_user_id>",
@@ -136,7 +136,7 @@ curl -X POST http://localhost:8060/api/v1/trigger \
 ### POST /api/v1/notify
 ```bash
 curl -X POST http://localhost:8060/api/v1/notify \
-  -H "X-Api-Token: change-me-to-a-strong-secret" \
+  -H "X-Api-Token: ${API_TOKEN:?Set API_TOKEN in your shell}" \
   -H "Content-Type: application/json" \
   -d '{
     "external_user_id": "<mattermost_user_id>",
@@ -214,8 +214,8 @@ docker compose exec -T postgres psql -U router -d ws_router \
 
 ### "Mattermost bot not responding"
 ```bash
-# Verify bot token
-cat .env | grep MATTERMOST_TOKEN
+# Check for a configured token without printing it
+grep -q '^MATTERMOST_TOKEN=.' .env && echo "Token setting found"
 
 # Check bot configuration in Mattermost
 # Settings → Integrations → Bot Accounts

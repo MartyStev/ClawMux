@@ -20,7 +20,9 @@ import uvicorn
 from fastapi import FastAPI
 from prometheus_client import make_asgi_app
 
+from src.api.auth import MetricsGuard
 from src.api.bitrix import router as bitrix_router
+from src.api.body_limit import BodySizeLimitMiddleware
 from src.api.mapping import router as mapping_router
 from src.api.mm_action import router as mm_action_router
 from src.api.notify import router as notify_router
@@ -28,6 +30,7 @@ from src.api.teams import router as teams_router
 from src.api.trigger import router as trigger_router
 from src.core.config import settings
 from src.core.database import dispose_engine
+from src.core.security import enforce_security_settings
 from src.router import Router
 from src.services.bitrix import BitrixAdapter
 from src.services.chat_adapter import ProviderRegistry
@@ -39,6 +42,8 @@ from src.services.telegram import TelegramAdapter
 from src.services.vk_teams import VkTeamsAdapter
 from src.services.ws_manager import WSConnectionManager
 from src.utils.health import health_router, init_health
+from src.utils.log_redaction import RedactQuerySecretsFilter
+from src.utils.tasks import drain_background_tasks, start_supervised_listeners
 
 _log_level_int = getattr(logging, settings.log_level.upper(), logging.INFO)
 
@@ -59,6 +64,9 @@ structlog.configure(
 
 logger = structlog.get_logger(__name__)
 
+# ?secret= / ?secure= are the only way some integrations can authenticate; keep them out of access logs
+logging.getLogger("uvicorn.access").addFilter(RedactQuerySecretsFilter())
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -72,14 +80,7 @@ async def lifespan(app: FastAPI):
         idle_timeout_sec=settings.ws_idle_timeout_sec,
     )
 
-    if not settings.credential_encryption_key.strip():
-        logger.warning(
-            "credential_encryption_disabled",
-            hint=(
-                "Set CREDENTIAL_ENCRYPTION_KEY (Fernet) to encrypt OpenClaw "
-                "private keys and tokens at rest; see SECURITY.md"
-            ),
-        )
+    enforce_security_settings()
 
     # ── Initialize components ─────────────────────────────────────
     mapping = MappingStorage()
@@ -122,7 +123,7 @@ async def lifespan(app: FastAPI):
         )
         registry.register(teams_adapter)
 
-    ws_manager = WSConnectionManager()
+    ws_manager = WSConnectionManager(mapping=mapping)
     await ws_manager.start()
     router = Router(mapping=mapping, ws_manager=ws_manager, providers=registry)
     ws_manager.set_proactive_handler(router.handle_proactive)
@@ -138,33 +139,25 @@ async def lifespan(app: FastAPI):
     init_health(ws_manager, mattermost=router.mattermost, providers=registry)
 
     # Start background listener loops for registered adapters
-    listener_tasks: list[asyncio.Task] = []
-    for adapter in registry.all():
-        t = asyncio.create_task(
-            adapter.start(on_message=router.handle_event),
-            name=f"{adapter.name}-listener",
-        )
-        listener_tasks.append(t)
+    listener_tasks = start_supervised_listeners(registry.all(), router.handle_event)
 
     logger.info("started_ok", active_providers=list(registry.supported_providers()))
 
-    yield
-
-    # ── Shutdown ──────────────────────────────────────────────
-    logger.info("shutting_down")
-
-    for adapter in registry.all():
-        await adapter.stop()
-
-    for t in listener_tasks:
-        t.cancel()
-    if listener_tasks:
+    try:
+        yield
+    finally:
+        logger.info("shutting_down")
+        for task in listener_tasks:
+            task.cancel()
         await asyncio.gather(*listener_tasks, return_exceptions=True)
-
-    await ws_manager.close_all()
-    await dispose_engine()
-
-    logger.info("shutdown_complete")
+        for adapter in registry.all():
+            await adapter.stop_receiving()
+        await drain_background_tasks(timeout=settings.shutdown_drain_timeout_sec)
+        await ws_manager.close_all()
+        for adapter in registry.all():
+            await adapter.stop()
+        await dispose_engine()
+        logger.info("shutdown_complete")
 
 
 # ── FastAPI App ──────────────────────────────────────────────────
@@ -174,6 +167,8 @@ app = FastAPI(
     version="4.0.0",
     lifespan=lifespan,
 )
+
+app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_request_body_bytes)
 
 # Health endpoints
 app.include_router(health_router)
@@ -189,8 +184,7 @@ app.include_router(bitrix_router)
 app.include_router(teams_router)
 
 # Prometheus metrics endpoint
-metrics_app = make_asgi_app()
-app.mount("/metrics", metrics_app)
+app.mount("/metrics", MetricsGuard(make_asgi_app()))
 
 
 if __name__ == "__main__":
