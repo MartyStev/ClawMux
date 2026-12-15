@@ -103,6 +103,17 @@ def test_postgres_reservations_long_ids_and_inbox(alembic_cfg, monkeypatch, tmp_
 
             await asyncio.gather(inbox.deliver_pending(handle), inbox.deliver_pending(handle))
             assert delivered == ["question"]
+
+            # Reuse the claim with the same event ID in two different providers.
+            other = PollCursorStore("vk_teams")
+            for store in (inbox, other):
+                message = ChannelEvent("u", "room", store.provider, "next", provider=store.provider)
+                await store.accept(6, [(6, message)])
+            for store in (inbox, other):
+                delivered.clear()
+                await store.deliver_pending(handle)
+                await store.deliver_pending(handle)
+                assert delivered == [store.provider]
         finally:
             await engine.dispose()
 
