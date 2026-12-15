@@ -117,7 +117,10 @@ class PollCursorStore:
             )
             rows = (
                 await session.execute(
+                    # The claim session has no loaded entities. Skip ORM synchronization
+                    # so RETURNING cannot prepend the composite key (provider, event_id).
                     update(PollInbox)
+                    .execution_options(synchronize_session=False)
                     .where(*available, PollInbox.event_id.in_(ids))
                     .values(lease_until=now + 90, owner=owner)
                     .returning(PollInbox.event_id, PollInbox.payload)
