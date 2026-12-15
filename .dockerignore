@@ -1,0 +1,17 @@
+**
+!Dockerfile
+!requirements.txt
+!src/
+!src/**
+!templates/
+!templates/**
+!alembic/
+!alembic/**
+!alembic.ini
+!docker/
+!docker/entrypoint.sh
+**/__pycache__/
+**/*.pyc
+!docker/Dockerfile.mock
+!scripts/
+!scripts/mock_openclaw.py

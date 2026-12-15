@@ -18,6 +18,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code (owned by root, read-only for the runtime user)
 COPY src/ ./src/
+COPY templates/ ./templates/
+RUN test -s templates/default_workspace/AGENTS.md && test -s templates/default_workspace/openclaw.json
 COPY alembic/ ./alembic/
 COPY alembic.ini .
 COPY docker/entrypoint.sh .
