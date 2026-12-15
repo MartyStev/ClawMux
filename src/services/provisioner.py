@@ -18,7 +18,14 @@ import structlog
 
 from src.core.config import settings
 from src.services.instance_target import InstanceTargetError, validate_instance_url
-from src.services.mapping import DeviceCredentials, InstanceInfo, InstanceNotFoundError, MappingStorage
+from src.services.mapping import (
+    DeviceCredentials,
+    InstanceInfo,
+    InstanceNotFoundError,
+    MappingStorage,
+    ProvisionCapacityError,
+    canonical_user_id,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -100,16 +107,34 @@ class InstanceProvisioner:
         mapping once they hold the lock, so a burst of first messages spawns a
         single container instead of one per message.
         """
-        async with self._identity_lock(f"{provider}:{user_id}"):
+        provider = provider.strip().lower()
+        try:
+            key = canonical_user_id(provider, user_id)
+        except ValueError as exc:
+            raise ProvisioningError("Invalid provisioning identity") from exc
+        async with self._identity_lock(key):
             try:
-                return await self.mapping.get_instance_by_identity(provider, user_id)
+                return await self.mapping.get_instance_by_identity(provider, user_id, fresh=True)
             except InstanceNotFoundError:
-                return await self._provision_unlocked(provider, user_id)
+                pass
+            try:
+                async with self.mapping.reserve_provisioning(key, settings.provisioning_max_instances) as owner:
+                    try:
+                        return await self.mapping.get_instance_by_identity(provider, user_id, fresh=True)
+                    except InstanceNotFoundError:
+                        return await self._provision_unlocked(provider, user_id, owner)
+            except ProvisionCapacityError as exc:
+                # The last slot may have been used by a replica provisioning this same user.
+                try:
+                    return await self.mapping.get_instance_by_identity(provider, user_id, fresh=True)
+                except InstanceNotFoundError:
+                    raise ProvisioningError(str(exc)) from exc
 
     async def _provision_unlocked(
         self,
         provider: str,
         user_id: str,
+        owner: str,
     ) -> InstanceInfo:
         logger.info(
             "auto_provisioning_started",
@@ -117,11 +142,6 @@ class InstanceProvisioner:
             user_id=user_id,
             driver=settings.provisioning_driver,
         )
-
-        cap = settings.provisioning_max_instances
-        if cap > 0 and await self.mapping.count_instances() >= cap:
-            logger.error("provisioning_capacity_reached", cap=cap, provider=provider, user_id=user_id)
-            raise ProvisioningError(f"Instance capacity reached (PROVISIONING_MAX_INSTANCES={cap})")
 
         driver = settings.provisioning_driver.lower().strip()
         if driver == "mock":
@@ -154,6 +174,7 @@ class InstanceProvisioner:
             instance_url=info.instance_url,
             credentials=info.credentials,
             role=role or "user",
+            reservation=owner,
         )
 
     async def _provision_mock(
@@ -184,14 +205,18 @@ class InstanceProvisioner:
         if not settings.provisioning_webhook_url:
             raise ProvisioningError("PROVISIONING_WEBHOOK_URL is not configured")
 
-        headers = {"Content-Type": "application/json"}
+        identity = canonical_user_id(provider, user_id)
+        headers = {
+            "Content-Type": "application/json",
+            "Idempotency-Key": str(uuid.uuid5(uuid.NAMESPACE_URL, f"clawmux:provision:{identity}")),
+        }
         if settings.provisioning_webhook_token:
             headers["Authorization"] = f"Bearer {settings.provisioning_webhook_token}"
 
         payload = {
             "provider": provider,
             "provider_user_id": user_id,
-            "app_user_id": f"{provider}:{user_id}",
+            "app_user_id": identity,
         }
 
         try:
@@ -244,8 +269,7 @@ class InstanceProvisioner:
 
         template_dir = settings.workspace_template_path
         if not os.path.exists(template_dir):
-            logger.warning("workspace_template_dir_not_found", template_dir=template_dir)
-            return
+            raise ProvisioningError("Workspace template directory is missing")
 
         dest_dir = os.path.join(settings.workspace_base_path, instance_uuid, "workspace")
         try:
@@ -278,3 +302,4 @@ class InstanceProvisioner:
             logger.info("workspace_template_seeded", instance_uuid=instance_uuid, dest_dir=dest_dir)
         except Exception as e:
             logger.error("workspace_template_seed_failed", instance_uuid=instance_uuid, error=str(e))
+            raise ProvisioningError("Could not initialize the workspace template") from e

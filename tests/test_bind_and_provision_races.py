@@ -13,6 +13,12 @@ from src.services.provisioner import InstanceProvisioner
 
 pytest.importorskip("aiosqlite")
 
+
+@pytest.fixture(autouse=True)
+def workspace(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "workspace_base_path", str(tmp_path))
+
+
 UUID_1 = "11111111-1111-1111-1111-111111111111"
 UUID_2 = "22222222-2222-2222-2222-222222222222"
 

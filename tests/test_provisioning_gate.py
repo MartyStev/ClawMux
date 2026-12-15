@@ -15,6 +15,11 @@ pytest.importorskip("aiosqlite")
 
 
 @pytest.fixture(autouse=True)
+def workspace(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "workspace_base_path", str(tmp_path))
+
+
+@pytest.fixture(autouse=True)
 def _defaults(monkeypatch):
     monkeypatch.setattr(settings, "provisioning_allowlist", "")
     monkeypatch.setattr(settings, "provisioning_max_instances", 0)
@@ -111,3 +116,31 @@ def test_zero_cap_means_unlimited(sqlite_db, monkeypatch):
             await provisioner.provision_instance("telegram", f"user{i}")
 
     asyncio.run(run())
+
+
+@pytest.mark.anyio
+async def test_two_replicas_compete_for_last_slot(sqlite_db, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "provisioning_driver", "mock")
+    monkeypatch.setattr(settings, "provisioning_allowed_instance_hosts", "")
+    monkeypatch.setattr(settings, "provisioning_max_instances", 1)
+    monkeypatch.setattr(settings, "workspace_base_path", str(tmp_path))
+    outcomes = await asyncio.gather(
+        *(InstanceProvisioner(MappingStorage()).provision_instance("telegram", uid) for uid in ("a", "b")),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(outcome, ProvisioningError) for outcome in outcomes) == 1
+    assert await MappingStorage().count_instances() == 1
+
+
+@pytest.mark.anyio
+async def test_long_provider_id_works_and_overflow_is_rejected_before_provisioning(sqlite_db, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "provisioning_driver", "mock")
+    monkeypatch.setattr(settings, "provisioning_allowed_instance_hosts", "")
+    monkeypatch.setattr(settings, "workspace_base_path", str(tmp_path))
+    storage = MappingStorage()
+    provisioner = InstanceProvisioner(storage)
+    info = await provisioner.provision_instance("teams", "a" * 128)
+    assert await storage.get_instance_by_identity("teams", "a" * 128) == info
+    with pytest.raises(ProvisioningError):
+        await provisioner.provision_instance("teams", "a" * 129)
+    assert await storage.count_instances() == 1

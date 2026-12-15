@@ -295,3 +295,12 @@ class PollInbox(Base):
     payload: Mapped[str] = mapped_column(EncryptedText)
     lease_until: Mapped[int] = mapped_column(BigInteger, server_default="0")
     owner: Mapped[str] = mapped_column(String(36), server_default="")
+
+
+class ProvisionReservation(Base):
+    """One outstanding provisioning operation per canonical user."""
+
+    __tablename__ = "provision_reservation"
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(36))
+    expires_at: Mapped[int] = mapped_column(BigInteger)

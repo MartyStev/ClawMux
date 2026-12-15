@@ -14,14 +14,18 @@ in the same transaction, so stale entries are reloaded on the next read in ANY
 replica — cache invalidation no longer depends on the writing process.
 """
 
+import asyncio
+import hashlib
 import time
+import uuid
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
 import structlog
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, literal, select, update
 from sqlalchemy.exc import IntegrityError
 
 from src.core.config import settings
@@ -31,6 +35,7 @@ from src.core.models import (
     AppUser,
     Instance,
     MappingState,
+    ProvisionReservation,
     UserChannel,
     UserIdentity,
     UserInstance,
@@ -49,6 +54,18 @@ class InstanceNotFoundError(Exception):
     def __init__(self, identifier: str):
         self.identifier = identifier
         super().__init__(f"No OpenClaw instance found for {identifier!r}")
+
+
+class ProvisionCapacityError(Exception):
+    """No provisioning slot is available."""
+
+
+def canonical_user_id(provider: str, user_id: str) -> str:
+    """Preserve existing short identifiers and keep longer provider identities within VARCHAR(64)."""
+    if provider not in SUPPORTED_PROVIDERS or not user_id or len(user_id) > 128:
+        raise ValueError("Invalid provider or provider user ID")
+    identity = f"{provider}:{user_id}"
+    return identity if len(identity) <= 64 else hashlib.sha256(identity.encode()).hexdigest()
 
 
 class MappingConflictError(Exception):
@@ -370,6 +387,45 @@ class MappingStorage:
         async with async_session_factory() as session:
             return int(await session.scalar(select(func.count()).select_from(Instance)) or 0)
 
+    @asynccontextmanager
+    async def reserve_provisioning(self, user_id: str, cap: int) -> AsyncIterator[str]:
+        """Reserve a slot in a short transaction. No DB connection is held during the webhook."""
+        reservation = ProvisionReservation
+        owner = str(uuid.uuid4())
+        lifetime = max(120, settings.provisioning_timeout_sec * 2 + 60)
+        deadline = time.monotonic() + lifetime
+        while True:
+            async with async_session_factory() as session, session.begin():
+                if session.get_bind().dialect.name == "postgresql":
+                    await session.execute(select(func.pg_advisory_xact_lock(727275)))
+                now = int(time.time())
+                await session.execute(delete(reservation).where(reservation.expires_at <= now))
+                values = select(literal(user_id), literal(owner), literal(now + lifetime))
+                if cap > 0:
+                    used = select(func.count()).select_from(Instance).scalar_subquery()
+                    reserved = select(func.count()).select_from(reservation).scalar_subquery()
+                    values = values.where(used + reserved < cap)
+                stmt = (
+                    dialect_insert(session, reservation.__table__)
+                    .from_select(["user_id", "owner", "expires_at"], values)
+                    .on_conflict_do_nothing()
+                    .returning(reservation.owner)
+                )
+                acquired = await session.scalar(stmt)
+                busy = not acquired and await session.get(reservation, user_id) is not None
+            if acquired:
+                break
+            if not busy or time.monotonic() >= deadline:
+                raise ProvisionCapacityError("Provisioning capacity reached")
+            await asyncio.sleep(0.2)
+        try:
+            yield owner
+        finally:
+            async with async_session_factory() as session, session.begin():
+                await session.execute(
+                    delete(reservation).where(reservation.user_id == user_id, reservation.owner == owner)
+                )
+
     # ── Mutations ──────────────────────────────────────────────────
 
     async def bind_user_instance(
@@ -381,6 +437,7 @@ class MappingStorage:
         credentials: DeviceCredentials,
         external_user_id: str | None = None,
         role: str | None = "user",
+        reservation: str | None = None,
     ) -> InstanceInfo:
         """
         Create or update AppUser, UserIdentity, Instance, and UserInstance in 3NF DB schema.
@@ -393,7 +450,7 @@ class MappingStorage:
         external_user_id that belongs to another user.
         """
         provider = self._validate_provider(provider)
-        app_user_id = f"{provider}:{provider_user_id}"
+        app_user_id = canonical_user_id(provider, provider_user_id)
         ext_user_id = external_user_id or app_user_id
         instance_cols = {
             "instance_url": instance_url,
@@ -409,6 +466,17 @@ class MappingStorage:
                 async with session.begin():
                     if session.get_bind().dialect.name == "postgresql":
                         await session.execute(select(func.pg_advisory_xact_lock(func.hashtext(app_user_id))))
+
+                    if reservation is not None:
+                        claimed = await session.scalar(
+                            delete(ProvisionReservation)
+                            .where(
+                                ProvisionReservation.user_id == app_user_id, ProvisionReservation.owner == reservation
+                            )
+                            .returning(ProvisionReservation.owner)
+                        )
+                        if not claimed:
+                            raise MappingConflictError("Provisioning reservation expired")
 
                     # Never overwrite credentials of an instance owned by someone else.
                     owner = await session.scalar(

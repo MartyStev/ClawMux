@@ -35,3 +35,23 @@ async def test_seed_workspace_template(tmp_path):
 
         sec_content = (dest_workspace / "subagents" / "sec.md").read_text(encoding="utf-8")
         assert sec_content == "Security subagent for inst-uuid-777"
+
+
+@pytest.mark.anyio
+async def test_failed_workspace_initialization_releases_capacity(sqlite_db, tmp_path, monkeypatch):
+    from src.services.mapping import MappingStorage
+    from src.services.provisioner import ProvisioningError
+
+    monkeypatch.setattr(settings, "workspace_base_path", str(tmp_path))
+    monkeypatch.setattr(settings, "workspace_template_path", str(tmp_path / "missing"))
+    monkeypatch.setattr(settings, "provisioning_driver", "mock")
+    monkeypatch.setattr(settings, "provisioning_allowed_instance_hosts", "localhost")
+    monkeypatch.setattr(settings, "provisioning_max_instances", 1)
+    storage = MappingStorage()
+    provisioner = InstanceProvisioner(storage)
+    with pytest.raises(ProvisioningError, match="template"):
+        await provisioner.provision_instance("telegram", "user1")
+    assert await storage.count_instances() == 0
+    monkeypatch.setattr(settings, "workspace_template_path", "templates/default_workspace")
+    created = await provisioner.provision_instance("telegram", "user2")
+    assert (tmp_path / created.instance_uuid / "workspace" / "AGENTS.md").exists()
