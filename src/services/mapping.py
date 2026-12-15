@@ -22,7 +22,6 @@ from typing import Any
 
 import structlog
 from sqlalchemy import delete, func, select, update
-from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 
 from src.core.config import settings
@@ -81,6 +80,7 @@ class InstanceInfo:
 
     instance_url: str
     credentials: DeviceCredentials
+    instance_uuid: str = ""
 
 
 # cache entry: (global mapping version, expiry epoch, value)
@@ -112,15 +112,7 @@ class MappingStorage:
         mode: 'bump' — version = version + 1; 'noop' — create only if absent.
         """
         table: Any = MappingState.__table__
-        dialect = session.get_bind().dialect.name
-        stmt: Any
-        if dialect == "postgresql":
-            stmt = postgresql.insert(table)
-        elif dialect == "sqlite":
-            stmt = sqlite.insert(table)
-        else:
-            raise RuntimeError(f"Unsupported dialect for mapping_state upsert: {dialect}")
-        stmt = stmt.values(id=1, version=1)
+        stmt = dialect_insert(session, table).values(id=1, version=1)
         if mode == "bump":
             stmt = stmt.on_conflict_do_update(
                 index_elements=["id"],
@@ -185,14 +177,16 @@ class MappingStorage:
         self,
         provider: str,
         provider_user_id: str,
+        *,
+        fresh: bool = False,
     ) -> InstanceInfo:
         """
         Get OpenClaw instance by channel identity (provider + provider_user_id).
         """
         provider = self._validate_provider(provider)
         key = (provider, provider_user_id)
-        version = await self._version()
-        cached = self._cache_get(self._identity_cache, key, version)
+        version = await self._version() if not fresh else None
+        cached = self._cache_get(self._identity_cache, key, version) if version is not None else None
         if cached is not None:
             return cached  # type: ignore[return-value]
 
@@ -222,6 +216,7 @@ class MappingStorage:
             )
             info = InstanceInfo(
                 instance_url=instance.instance_url,
+                instance_uuid=instance.instance_uuid,
                 credentials=DeviceCredentials(
                     device_id=instance.device_id,
                     public_key_b64=instance.public_key_b64,
@@ -230,13 +225,16 @@ class MappingStorage:
                     gateway_token=instance.gateway_token,
                 ),
             )
-            self._cache_put(self._identity_cache, key, version, info)
+            if version is not None:
+                self._cache_put(self._identity_cache, key, version, info)
             return info
 
     async def get_instance_by_external_id(
         self,
         external_user_id: str,
         provider: str = DEFAULT_PROVIDER,
+        *,
+        fresh: bool = False,
     ) -> tuple[str, InstanceInfo]:
         """
         Resolve provider user ID + instance by external user ID.
@@ -246,8 +244,8 @@ class MappingStorage:
         """
         provider = self._validate_provider(provider)
         key = (external_user_id, provider)
-        version = await self._version()
-        cached = self._cache_get(self._external_id_cache, key, version)
+        version = await self._version() if not fresh else None
+        cached = self._cache_get(self._external_id_cache, key, version) if version is not None else None
         if cached is not None:
             return cached  # type: ignore[return-value]
 
@@ -285,6 +283,7 @@ class MappingStorage:
                 provider_user_id,
                 InstanceInfo(
                     instance_url=instance.instance_url,
+                    instance_uuid=instance.instance_uuid,
                     credentials=DeviceCredentials(
                         device_id=instance.device_id,
                         public_key_b64=instance.public_key_b64,
@@ -294,7 +293,8 @@ class MappingStorage:
                     ),
                 ),
             )
-            self._cache_put(self._external_id_cache, key, version, value)
+            if version is not None:
+                self._cache_put(self._external_id_cache, key, version, value)
             return value
 
     # ── Cache invalidation ─────────────────────────────────────────
@@ -313,15 +313,12 @@ class MappingStorage:
         self.invalidate_external_id_cache()
 
     async def reload_cache_version(self) -> int:
-        """
-        Re-read the global version and drop entries produced by an older one.
-        Used by POST /api/v1/mappings/reload after external DB edits.
-        """
+        """Publish external edits to all replicas, even when the editor did not bump the version."""
+        async with async_session_factory() as session, session.begin():
+            await self._bump_version(session)
+            version = await self._cache_version(session)
+        self.invalidate_cache()
         self._version_state = None
-        version = await self._version()
-        for cache in (self._identity_cache, self._external_id_cache):
-            for key in [k for k, (v, _, _) in cache.items() if v != version]:
-                cache.pop(key, None)
         return version
 
     # ── Channel bookkeeping (proactive delivery) ───────────────────
@@ -486,4 +483,4 @@ class MappingStorage:
             provider_user_id=provider_user_id,
             instance_uuid=instance_uuid,
         )
-        return InstanceInfo(instance_url=instance_url, credentials=credentials)
+        return InstanceInfo(instance_url=instance_url, credentials=credentials, instance_uuid=instance_uuid)
