@@ -235,3 +235,26 @@ def test_strict_mode_requires_an_instance_host_allowlist(monkeypatch):
         await mgr.close_all()
 
     asyncio.run(run())
+
+
+@pytest.mark.anyio
+async def test_real_mapping_rechecked_after_wait_and_before_guardian_reconnect(sqlite_db):
+    from src.services.mapping import InstanceNotFoundError, MappingStorage
+
+    storage = MappingStorage()
+    first = await storage.bind_user_instance(
+        "telegram", "u", "11111111-2222-3333-4444-555555555555", "ws://x/ws", INFO.credentials
+    )
+    manager = WSConnectionManager(mapping=storage)
+    try:
+        await manager.send_message("telegram:u", first, "first")
+        await MappingStorage().bind_user_instance(
+            "telegram", "u", "22222222-2222-3333-4444-555555555555", "ws://y/ws", INFO.credentials
+        )
+        with pytest.raises(InstanceNotFoundError):
+            await manager.send_message("telegram:u", first, "stale")
+        FakeClient.created[0].drop()
+        await _settle(lambda: manager.active_count == 0)
+        assert len(FakeClient.created) == 1
+    finally:
+        await manager.close_all()

@@ -106,6 +106,7 @@ async def trigger(
     fire_and_forget(
         app_router.trigger_message(
             user_id=provider_user_id,
+            external_user_id=req.external_user_id,
             info=info,
             text=req.text,
             session_key=req.session_key,

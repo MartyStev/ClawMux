@@ -132,12 +132,6 @@ class Router:
         self.provisioner = InstanceProvisioner(mapping=self.mapping)
         limit = settings.max_concurrent_messages
         self._inflight: asyncio.Semaphore | None = asyncio.Semaphore(limit) if limit > 0 else None
-        # Fast-path cache for last known channel per identity key — the source
-        # of truth is the user_channel table (survives restarts, shared across
-        # replicas), this dict only avoids a DB read on the proactive path.
-        self._user_channels: dict[str, str] = {}
-        # channels already written to the DB, so unchanged ones are not rewritten on every message
-        self._persisted_channels: dict[str, str] = {}
         # Dify fallback — active only when DIFY_API_KEY is configured
         self._dify: DifyClient | None = (
             DifyClient(
@@ -160,35 +154,26 @@ class Router:
     def _identity_key(provider: str, provider_user_id: str) -> str:
         return f"{provider}:{provider_user_id}"
 
-    @classmethod
-    def _normalize_identity_key(cls, provider: str, user_id: str) -> str:
-        return user_id if user_id.startswith(f"{provider}:") else cls._identity_key(provider, user_id)
-
-    @staticmethod
-    def _provider_user_id(identity_key: str, provider: str) -> str:
-        prefix = f"{provider}:"
-        return identity_key[len(prefix) :] if identity_key.startswith(prefix) else identity_key
-
     async def _revalidate_cached_info(self, identity_key: str, event: ChannelEvent, log) -> InstanceInfo | None:
         """
         Return the instance for a user that already has a live WS connection,
         or None when the normal lookup must run.
 
-        The cached connection is checked against the (version-cached) mapping so
-        a revoked or rebound user cannot keep talking to the old instance. A
-        mapping backend outage keeps the cached connection: nothing can have
-        been revoked while the DB is unreachable.
+        The manager checks the binding again under its send lock. A lookup failure
+        cannot authorize a workspace write or dispatch to a stale connection.
         """
         cached = self.ws_manager.get_cached_info(identity_key)
         if cached is None:
             return None
         try:
-            fresh: InstanceInfo | None = await self.mapping.get_instance_by_identity(event.provider, event.user_id)
+            fresh: InstanceInfo | None = await self.mapping.get_instance_by_identity(
+                event.provider, event.user_id, fresh=True
+            )
         except InstanceNotFoundError:
             fresh = None
         except (SQLAlchemyError, OSError) as e:
             log.warning("mapping_revalidation_failed", error=str(e))
-            return cached
+            raise
         if fresh != cached:
             log.info("cached_connection_invalidated", reason="rebound" if fresh else "revoked")
             await self.ws_manager.close_connection(identity_key)
@@ -270,6 +255,7 @@ class Router:
                 message=message_text,
                 session_key=f"{event.provider}:chan:{event.channel_id}",
                 on_stream=streamer.on_stream if streamer else None,
+                reply_channel=event.channel_id,
             )
 
             if response:
@@ -332,6 +318,8 @@ class Router:
         if info is not None:
             return info
         try:
+            if event.file_ids or event.attachments:
+                return await self.mapping.get_instance_by_identity(event.provider, event.user_id, fresh=True)
             return await self.mapping.get_instance_by_identity(event.provider, event.user_id)
         except InstanceNotFoundError:
             log.warning("user_not_mapped")
@@ -451,14 +439,7 @@ class Router:
             log.info("response_delivered", response_len=len(response))
 
     async def _remember_channel(self, identity_key: str, provider: str, provider_user_id: str, channel_id: str) -> None:
-        """Cache the last known channel locally and persist it to the DB when it changed.
-
-        A DB failure must never break message routing, so it is only logged; the
-        write is retried on the next message.
-        """
-        self._user_channels[identity_key] = channel_id
-        if self._persisted_channels.get(identity_key) == channel_id:
-            return
+        """The conditional upsert is atomic even when another replica changed the channel."""
         try:
             await self.mapping.remember_channel(provider, provider_user_id, channel_id)
         except Exception as e:
@@ -469,7 +450,6 @@ class Router:
                 error=str(e),
             )
             return
-        self._persisted_channels[identity_key] = channel_id
 
     async def _typing_loop(self, adapter: Any, channel_id: str, parent_id: str = "") -> None:
         """Send 'typing...' every 4s until cancelled."""
@@ -526,7 +506,7 @@ class Router:
         _t_start = time.monotonic()
         try:
             response = await self._dify.chat(  # type: ignore[union-attr]
-                user_id=event.user_id,
+                user_id=identity_key,
                 message=event.text,
                 on_stream=streamer.on_stream if streamer else None,
             )
@@ -568,21 +548,14 @@ class Router:
         provider_user_id: str,
         provider: str = DEFAULT_PROVIDER,
     ) -> str:
-        """Get the user's last known channel (local cache → DB), or create a DM."""
-        channel_id = self._user_channels.get(identity_key)
-        if not channel_id:
-            try:
-                channel_id = await self.mapping.get_channel(provider, provider_user_id)
-            except Exception as e:
-                logger.warning(
-                    "channel_lookup_failed",
-                    provider=provider,
-                    user_id=identity_key,
-                    error=str(e),
-                )
-            if channel_id:
-                self._user_channels[identity_key] = channel_id
-                return channel_id
+        """Use shared state on every delivery, including after another replica received an event."""
+        try:
+            channel_id = await self.mapping.get_channel(provider, provider_user_id)
+        except Exception as e:
+            logger.warning("channel_lookup_failed", provider=provider, user_id=identity_key, error=str(e))
+            return ""
+        if channel_id:
+            return channel_id
 
         adapter = self.get_adapter(provider)
         if not adapter:
@@ -600,8 +573,11 @@ class Router:
         text: str,
         session_key: str | None = None,
         provider: str = DEFAULT_PROVIDER,
+        external_user_id: str | None = None,
     ) -> None:
         async with self._capacity():
+            if external_user_id is not None:
+                user_id, info = await self.mapping.get_instance_by_external_id(external_user_id, provider, fresh=True)
             await self._process_trigger(user_id, info, text, session_key, provider)
 
     async def _process_trigger(
@@ -629,7 +605,12 @@ class Router:
         try:
             log.info("triggering_message")
             response, media_paths = await self.ws_manager.send_message(
-                user_id=identity_key, info=info, message=text, session_key=session_key, on_stream=None
+                user_id=identity_key,
+                info=info,
+                message=text,
+                session_key=session_key,
+                on_stream=None,
+                reply_channel=channel_id,
             )
 
             if response:
@@ -654,12 +635,14 @@ class Router:
         user_id: str,
         text: str,
         provider: str = DEFAULT_PROVIDER,
+        channel_id: str = "",
+        external_user_id: str | None = None,
     ) -> None:
-        """
-        Deliver a proactive message from OpenClaw to the user's last known channel.
-        """
-        identity_key = self._normalize_identity_key(provider, user_id)
-        provider_user_id = self._provider_user_id(identity_key, provider)
+        """Deliver a notification to the resolved provider identity."""
+        if external_user_id is not None:
+            user_id, _ = await self.mapping.get_instance_by_external_id(external_user_id, provider, fresh=True)
+        identity_key = self._identity_key(provider, user_id)
+        provider_user_id = user_id
         log = logger.bind(
             provider=provider,
             user_id=identity_key,
@@ -671,7 +654,7 @@ class Router:
             log.warning("proactive_no_adapter", provider=provider)
             return
 
-        channel_id = await self.get_or_create_channel(
+        channel_id = channel_id or await self.get_or_create_channel(
             identity_key,
             provider_user_id,
             provider,

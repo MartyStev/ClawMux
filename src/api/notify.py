@@ -75,6 +75,7 @@ async def notify(
     fire_and_forget(
         app_router.handle_proactive(
             user_id=provider_user_id,
+            external_user_id=req.external_user_id,
             text=req.text,
             provider=provider,
         ),

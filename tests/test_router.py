@@ -43,6 +43,7 @@ def test_trigger_message_sends_to_ws_manager():
         message="test message",
         session_key="test:session",
         on_stream=None,
+        reply_channel="channel-123",
     )
     mattermost.send_reply.assert_called_once_with("channel-123", "response text")
 
@@ -86,8 +87,9 @@ def test_handle_event_routes_message():
     mattermost.send_reply.assert_called()
 
 
-def test_handle_event_fallback_to_dify():
+def test_handle_event_fallback_to_dify(monkeypatch):
     """Test that handle_event falls back to Dify when no instance found."""
+    monkeypatch.setattr("src.router.settings.enable_auto_provisioning", False)
     # Mocks
     mapping = AsyncMock()
     mapping.get_instance_by_identity.side_effect = InstanceNotFoundError("mattermost:user-1")

@@ -71,7 +71,7 @@ def _router() -> tuple[Router, AsyncMock]:
     return Router(mapping, MagicMock(), AsyncMock()), mapping
 
 
-def test_router_persists_a_channel_once_not_on_every_message():
+def test_router_checks_shared_channel_on_every_message():
     router, mapping = _router()
 
     async def run():
@@ -79,7 +79,7 @@ def test_router_persists_a_channel_once_not_on_every_message():
             await router._remember_channel("telegram:u1", "telegram", "u1", "chat-1")
 
     asyncio.run(run())
-    assert mapping.remember_channel.await_count == 1
+    assert mapping.remember_channel.await_count == 5
 
 
 def test_router_persists_again_when_the_channel_changes():
@@ -100,10 +100,7 @@ def test_router_retries_persisting_after_a_db_failure_and_still_routes():
 
     async def run():
         await router._remember_channel("telegram:u1", "telegram", "u1", "chat-1")  # fails, swallowed
-        local = router._user_channels["telegram:u1"]
         await router._remember_channel("telegram:u1", "telegram", "u1", "chat-1")  # retried
-        await router._remember_channel("telegram:u1", "telegram", "u1", "chat-1")  # now skipped
-        return local
 
-    assert asyncio.run(run()) == "chat-1"
+    asyncio.run(run())
     assert mapping.remember_channel.await_count == 2

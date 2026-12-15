@@ -78,10 +78,11 @@ def test_unchanged_mapping_keeps_connection():
     assert ws.send_message.call_args.kwargs["info"] == _info("a")
 
 
-def test_mapping_backend_outage_keeps_cached_connection():
+def test_mapping_backend_outage_cannot_authorize_cached_connection():
     router, ws, _ = _router(_info("a"), mapping_error=OSError("db down"))
 
-    asyncio.run(router.handle_event(EVENT))
+    with pytest.raises(OSError):
+        asyncio.run(router.handle_event(EVENT))
 
     ws.close_connection.assert_not_called()
-    assert ws.send_message.call_args.kwargs["info"] == _info("a")
+    ws.send_message.assert_not_called()

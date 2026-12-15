@@ -20,7 +20,7 @@ import structlog
 
 from src.core.config import settings
 from src.services.instance_target import InstanceTargetError, validate_instance_url
-from src.services.mapping import InstanceInfo
+from src.services.mapping import DEFAULT_PROVIDER, InstanceInfo, InstanceNotFoundError, MappingStorage
 from src.services.openclaw_client import OpenClawClient, OpenClawConnectionError
 from src.utils.metrics import ws_active_connections, ws_errors_total
 
@@ -43,7 +43,8 @@ class WSConnectionManager:
 
     def __init__(
         self,
-        on_proactive: Callable[[str, str], Awaitable[None]] | None = None,
+        on_proactive: Callable[..., Awaitable[None]] | None = None,
+        mapping: MappingStorage | None = None,
     ):
         """
         Args:
@@ -51,6 +52,7 @@ class WSConnectionManager:
                           Signature: async def on_proactive(user_id: str, text: str)
         """
         self._on_proactive = on_proactive
+        self._mapping = mapping
         self._clients: dict[str, OpenClawClient] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         # Serializes whole logical sends (send + reconnect-retry) per user,
@@ -85,17 +87,38 @@ class WSConnectionManager:
         """Return cached InstanceInfo if we already have a connection for this user."""
         return self._user_info.get(user_id)
 
-    def set_proactive_handler(self, handler: Callable[[str, str], Awaitable[None]]) -> None:
+    def set_proactive_handler(self, handler: Callable[..., Awaitable[None]]) -> None:
         self._on_proactive = handler
 
-    def _make_proactive_cb(self, user_id: str) -> Callable[[str], Awaitable[None]]:
+    def _make_proactive_cb(self, user_id: str, source: InstanceInfo | None = None) -> Callable[[str], Awaitable[None]]:
         """Create a proactive callback bound to a specific user_id."""
 
-        async def _cb(text: str) -> None:
-            if self._on_proactive:
+        async def _cb(text: str, channel_id: str = "") -> None:
+            if self._on_proactive is None or self._shutting_down:
+                return
+            if source is not None and (
+                self._user_info.get(user_id) != source or not await self._current(user_id, source)
+            ):
+                return
+            provider, sep, uid = user_id.partition(":")
+            if not sep:
                 await self._on_proactive(user_id, text)
+            else:
+                await self._on_proactive(uid, text, provider=provider, channel_id=channel_id)
 
         return _cb
+
+    async def _current(self, user_id: str, info: InstanceInfo) -> bool:
+        if self._mapping is None:
+            return True
+        provider, sep, uid = user_id.partition(":")
+        try:
+            current = await self._mapping.get_instance_by_identity(
+                provider if sep else DEFAULT_PROVIDER, uid if sep else user_id, fresh=True
+            )
+        except InstanceNotFoundError:
+            return False
+        return current == info
 
     async def get_or_create(self, user_id: str, info: InstanceInfo) -> OpenClawClient:
         """
@@ -106,7 +129,7 @@ class WSConnectionManager:
         async with lock:
             client = self._clients.get(user_id)
 
-            if client is not None and client.is_connected:
+            if client is not None and client.is_connected and self._user_info.get(user_id) == info:
                 logger.debug("connection_reused", user_id=user_id)
                 return client
 
@@ -130,7 +153,7 @@ class WSConnectionManager:
         new_client = OpenClawClient(
             instance_url=info.instance_url,
             credentials=info.credentials,
-            on_proactive=self._make_proactive_cb(user_id),
+            on_proactive=self._make_proactive_cb(user_id, info),
         )
         try:
             await self._connect_with_retry(user_id, new_client)
@@ -213,7 +236,13 @@ class WSConnectionManager:
                 try:
                     async with self._get_lock(user_id):
                         # close_connection may have run while we waited for the lock
-                        if user_id not in self._user_info:
+                        if self._clients.get(user_id) is not client or self._user_info.get(user_id) != info:
+                            continue
+                        if not await self._current(user_id, info):
+                            self._clients.pop(user_id, None)
+                            self._user_info.pop(user_id, None)
+                            ws_active_connections.set(len(self._clients))
+                            await client.close()
                             break
                         await self._replace_client_locked(user_id, info)
                 except Exception as e:
@@ -242,6 +271,8 @@ class WSConnectionManager:
         message: str,
         session_key: str = "agent:main:main",
         on_stream: Callable[[str], Awaitable[None]] | None = None,
+        idempotency_key: str | None = None,
+        reply_channel: str = "",
     ) -> tuple[str, list[str]]:
         """
         Send a message to user's OpenClaw instance and get the response.
@@ -253,10 +284,12 @@ class WSConnectionManager:
         duplicate processing.
         """
         self._last_active[user_id] = time.time()  # track activity for idle cleanup
-        idempotency_key = str(uuid.uuid4())
+        idempotency_key = idempotency_key or str(uuid.uuid4())
 
         try:
             async with self._get_send_lock(user_id):
+                if not await self._current(user_id, info):
+                    raise InstanceNotFoundError(user_id)
                 client = await self.get_or_create(user_id, info)
 
                 try:
@@ -265,16 +298,20 @@ class WSConnectionManager:
                         session_key=session_key,
                         on_stream=on_stream,
                         idempotency_key=idempotency_key,
+                        reply_channel=reply_channel,
                     )
                 except Exception as e:
                     logger.warning("send_failed_reconnecting", user_id=user_id, error=str(e))
                     await client.close()
+                    if not await self._current(user_id, info):
+                        raise InstanceNotFoundError(user_id) from e
                     client = await self.get_or_create(user_id, info)
                     return await client.send_message(
                         message,
                         session_key=session_key,
                         on_stream=on_stream,
                         idempotency_key=idempotency_key,
+                        reply_channel=reply_channel,
                     )
         finally:
             # A long streamed answer must not look idle to the cleanup loop.
