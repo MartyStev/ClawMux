@@ -111,7 +111,7 @@ def test_adapter_start_aborts_when_cursor_cannot_be_loaded():
         async def load(self) -> int:
             raise PollCursorUnavailableError("db down")
 
-        async def save(self, cursor: int) -> None:  # noqa: ARG002
+        async def accept(self, cursor: int, events) -> None:  # noqa: ARG002
             return None
 
     adapter = TelegramAdapter(bot_token="t", base_url="https://example.invalid", cursor_store=_Unavailable())
@@ -132,7 +132,7 @@ class _RecordingStore:
     async def load(self) -> int:
         return self.stored
 
-    async def save(self, cursor: int) -> None:
+    async def accept(self, cursor: int, events) -> None:
         self.saved.append(cursor)
 
 
@@ -254,3 +254,56 @@ def test_vk_poll_loop_ignores_out_of_order_ids():
     assert seen["params"]["lastEventId"] == 50  # resumed from store
     assert adapter._last_event_id == 60  # never rewound to 40
     assert adapter._cursor_store.saved == [60]  # type: ignore[union-attr]
+
+
+@pytest.mark.anyio
+async def test_restart_after_commit_replays_only_unfinished_messages(sqlite_db):
+    from src.services.chat_adapter import ChannelEvent
+
+    store = PollCursorStore("telegram")
+    event = ChannelEvent("u", "room", "question", "msg", provider="telegram")
+    await store.accept(12, [(12, event)])
+    resumed = PollCursorStore("telegram")
+    assert await resumed.load() == 12
+    delivered = []
+
+    async def deliver(message):
+        delivered.append(message.text)
+
+    await resumed.deliver_pending(deliver)
+    await store.accept(12, [(12, event)])
+    await store.deliver_pending(deliver)
+    assert delivered == ["question"]
+
+
+@pytest.mark.anyio
+async def test_interrupted_delivery_keeps_encrypted_message_and_stable_key(sqlite_db, monkeypatch):
+    from cryptography.fernet import Fernet
+    from sqlalchemy import text
+
+    from src.core.config import settings
+    from src.services.chat_adapter import ChannelEvent
+
+    monkeypatch.setattr(settings, "credential_encryption_keys", Fernet.generate_key().decode())
+    store = PollCursorStore("telegram")
+    await store.accept(1, [(1, ChannelEvent("u", "room", "private message", "id", provider="telegram"))])
+    async with sqlite_db() as session:
+        payload = await session.scalar(text("select payload from poll_inbox"))
+    assert payload.startswith("fernet:v1:") and "private message" not in payload
+    keys = []
+
+    async def interrupted(event):
+        keys.append(event.delivery_key)
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await store.deliver_pending(interrupted)
+
+    async def success(event):
+        assert event.text == "private message"
+        keys.append(event.delivery_key)
+
+    async with sqlite_db() as session, session.begin():
+        await session.execute(text("update poll_inbox set lease_until=0"))
+    await PollCursorStore("telegram").deliver_pending(success)
+    assert len(keys) == 2 and keys[0] and keys[0] == keys[1]

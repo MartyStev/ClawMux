@@ -110,3 +110,34 @@ def test_drain_cancels_tasks_that_exceed_the_timeout():
 
     t = asyncio.run(run())
     assert t.cancelled()
+
+
+@pytest.mark.anyio
+async def test_lifespan_drains_outgoing_reply_before_closing_http(monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+
+    from src.core.config import settings
+    from src.main import lifespan
+
+    for provider in ("mattermost", "telegram", "vk_teams", "slack", "teams"):
+        monkeypatch.setattr(settings, "enable_" + provider, False)
+    monkeypatch.setattr(settings, "enable_bitrix", True)
+    monkeypatch.setattr(settings, "strict_security", False)
+    monkeypatch.setattr(settings, "bitrix_webhook_url", "https://example.invalid/mock")
+    app = FastAPI()
+
+    async def remote(self, request, **kwargs):
+        assert not self.is_closed
+        return httpx.Response(200, json={"result": 123}, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", remote)
+    async with lifespan(app):
+        adapter = app.state.registry.get("bitrix")
+
+        async def late_reply():
+            await asyncio.sleep(0.01)
+            return await adapter.send_reply("room", "answer")
+
+        reply = fire_and_forget(late_reply())
+    assert reply.result() == "123"

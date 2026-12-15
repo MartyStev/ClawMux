@@ -7,20 +7,25 @@ start with cursor=0 the whole backlog is replayed into the router — old
 messages re-processed with fresh idempotency keys.
 
 Cursors are stored in the `poll_cursor` table. Monotonic writes only (a
-smaller value never overwrites a larger one). A failed save degrades to
-in-memory behaviour with a warning — polling must not stop because of it. A
-failed load does NOT fall back to 0 (that replays the whole backlog): it is
-retried and then raised, so the adapter start fails and gets re-run by the
-listener supervisor.
+smaller value never overwrites a larger one). Adapters use accept() to persist
+normalized events in the same transaction. An unsuccessful commit leaves
+the local cursor unchanged. A failed initial load is retried by the supervisor.
 """
 
 import asyncio
+import json
+import time
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict
 
 import structlog
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 
 from src.core.database import async_session_factory, dialect_insert
-from src.core.models import PollCursor
+from src.core.models import PollCursor, PollInbox
+from src.services.chat_adapter import ChannelEvent
+from src.utils.tasks import fire_and_forget
 
 logger = structlog.get_logger(__name__)
 
@@ -70,3 +75,92 @@ class PollCursorStore:
                     )
         except Exception as e:
             logger.warning("poll_cursor_save_failed", provider=self.provider, error=str(e))
+
+    async def accept(self, cursor: int, events: list[tuple[int, ChannelEvent]]) -> None:
+        """Commit pending work before acknowledging the provider. Failures must stop cursor advancement."""
+        async with async_session_factory() as session, session.begin():
+            await session.execute(
+                dialect_insert(session, PollCursor.__table__)
+                .values(provider=self.provider, cursor=0)
+                .on_conflict_do_nothing()
+            )
+            state = (
+                await session.scalars(select(PollCursor).where(PollCursor.provider == self.provider).with_for_update())
+            ).one()
+            for event_id, event in events:
+                if state.cursor < event_id <= cursor:
+                    payload = asdict(event)
+                    payload["delivery_key"] = str(uuid.uuid5(uuid.NAMESPACE_URL, f"clawmux:{self.provider}:{event_id}"))
+                    await session.execute(
+                        dialect_insert(session, PollInbox.__table__)
+                        .values(
+                            provider=self.provider,
+                            event_id=event_id,
+                            payload=json.dumps(payload),
+                        )
+                        .on_conflict_do_nothing()
+                    )
+            state.cursor = max(state.cursor, cursor)
+
+    async def deliver_pending(self, handler: Callable[[ChannelEvent], Awaitable[None]]) -> None:
+        """Claim a bounded batch, releasing the DB connection before network I/O."""
+        owner = str(uuid.uuid4())
+        now = int(time.time())
+        available = (PollInbox.provider == self.provider, PollInbox.lease_until <= now)
+        async with async_session_factory() as session, session.begin():
+            ids = (
+                select(PollInbox.event_id)
+                .where(*available)
+                .order_by(PollInbox.event_id)
+                .limit(32)
+                .with_for_update(skip_locked=True)
+            )
+            rows = (
+                await session.execute(
+                    update(PollInbox)
+                    .where(*available, PollInbox.event_id.in_(ids))
+                    .values(lease_until=now + 90, owner=owner)
+                    .returning(PollInbox.event_id, PollInbox.payload)
+                )
+            ).all()
+        if not rows:
+            return
+
+        owned = (PollInbox.provider == self.provider, PollInbox.owner == owner)
+
+        async def heartbeat() -> None:
+            while True:
+                await asyncio.sleep(30)
+                try:
+                    async with async_session_factory() as session, session.begin():
+                        await session.execute(update(PollInbox).where(*owned).values(lease_until=int(time.time()) + 90))
+                except Exception:
+                    logger.exception("poll_lease_renewal_failed", provider=self.provider)
+
+        async def deliver(event_id: int, payload: str) -> None:
+            try:
+                await handler(ChannelEvent(**json.loads(payload)))
+                async with async_session_factory() as session, session.begin():
+                    await session.execute(delete(PollInbox).where(*owned, PollInbox.event_id == event_id))
+            except Exception:
+                logger.exception("poll_delivery_failed", provider=self.provider, event_id=event_id)
+
+        renewal = asyncio.create_task(heartbeat())
+        try:
+            await asyncio.gather(*(deliver(i, payload) for i, payload in sorted(rows)))
+        finally:
+            renewal.cancel()
+            await asyncio.gather(renewal, return_exceptions=True)
+            async with async_session_factory() as session, session.begin():
+                await session.execute(
+                    update(PollInbox).where(*owned).values(owner="", lease_until=int(time.time()) + 5)
+                )
+
+    async def worker(self, handler: Callable[[ChannelEvent], Awaitable[None]]) -> None:
+        """Cancelling intake leaves the current batch in the application's shutdown drain."""
+        while True:
+            try:
+                await asyncio.shield(fire_and_forget(self.deliver_pending(handler), name=f"{self.provider}-batch"))
+            except Exception:
+                logger.exception("poll_inbox_unavailable", provider=self.provider)
+            await asyncio.sleep(0.5)

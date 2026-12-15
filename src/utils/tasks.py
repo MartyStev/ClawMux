@@ -51,15 +51,18 @@ def fire_and_forget(coro: Awaitable[Any], *, name: str | None = None) -> asyncio
 
 async def drain_background_tasks(timeout: float) -> None:
     """Wait up to *timeout* seconds for in-flight background tasks, then cancel the rest."""
-    pending = list(_background_tasks)
-    if not pending:
-        return
-    _, still_running = await asyncio.wait(pending, timeout=timeout)
-    for t in still_running:
-        t.cancel()
-    if still_running:
-        await asyncio.gather(*still_running, return_exceptions=True)
-        logger.warning("background_tasks_cancelled_on_shutdown", count=len(still_running))
+    deadline = asyncio.get_running_loop().time() + timeout
+    while _background_tasks:
+        remaining = deadline - asyncio.get_running_loop().time()
+        pending = list(_background_tasks)
+        if remaining <= 0:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            logger.warning("background_tasks_cancelled_on_shutdown", count=len(pending))
+        else:
+            await asyncio.wait(pending, timeout=remaining)
+        await asyncio.sleep(0)
 
 
 async def supervise_listener(

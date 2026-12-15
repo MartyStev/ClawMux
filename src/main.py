@@ -143,25 +143,21 @@ async def lifespan(app: FastAPI):
 
     logger.info("started_ok", active_providers=list(registry.supported_providers()))
 
-    yield
-
-    # ── Shutdown ──────────────────────────────────────────────
-    logger.info("shutting_down")
-
-    for adapter in registry.all():
-        await adapter.stop()
-
-    for t in listener_tasks:
-        t.cancel()
-    if listener_tasks:
+    try:
+        yield
+    finally:
+        logger.info("shutting_down")
+        for task in listener_tasks:
+            task.cancel()
         await asyncio.gather(*listener_tasks, return_exceptions=True)
-
-    # Let in-flight message handlers finish before their WS/DB resources go away.
-    await drain_background_tasks(timeout=settings.shutdown_drain_timeout_sec)
-    await ws_manager.close_all()
-    await dispose_engine()
-
-    logger.info("shutdown_complete")
+        for adapter in registry.all():
+            await adapter.stop_receiving()
+        await drain_background_tasks(timeout=settings.shutdown_drain_timeout_sec)
+        await ws_manager.close_all()
+        for adapter in registry.all():
+            await adapter.stop()
+        await dispose_engine()
+        logger.info("shutdown_complete")
 
 
 # ── FastAPI App ──────────────────────────────────────────────────

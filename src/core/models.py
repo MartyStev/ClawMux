@@ -284,3 +284,14 @@ class MappingState(Base):
         DateTime(timezone=True),
         server_default=func.now(),
     )
+
+
+class PollInbox(Base):
+    """Pending normalized events. A lease lets another worker recover an interrupted delivery."""
+
+    __tablename__ = "poll_inbox"
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    event_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    payload: Mapped[str] = mapped_column(EncryptedText)
+    lease_until: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    owner: Mapped[str] = mapped_column(String(36), server_default="")

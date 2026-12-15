@@ -255,6 +255,7 @@ class Router:
                 message=message_text,
                 session_key=f"{event.provider}:chan:{event.channel_id}",
                 on_stream=streamer.on_stream if streamer else None,
+                idempotency_key=event.delivery_key or None,
                 reply_channel=event.channel_id,
             )
 

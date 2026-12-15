@@ -20,11 +20,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from sqlalchemy import text  # noqa: E402
+from sqlalchemy import inspect, text  # noqa: E402
 
 from src.core.crypto import (  # noqa: E402
     configured_keys,
     encrypt_secret,
+    is_encrypted,
     needs_rotation,
     rotate_secret,
     validate_encryption_config,
@@ -53,7 +54,7 @@ async def main(dry_run: bool, rotate: bool) -> int:
                 value = row[f"raw_{i}"] or ""
                 if not value:
                     continue
-                if not value.startswith("fernet:v1:"):
+                if not is_encrypted(value):
                     params[column] = encrypt_secret(value)
                 elif rotate and needs_rotation(value):
                     params[column] = rotate_secret(value)
@@ -68,6 +69,22 @@ async def main(dry_run: bool, rotate: bool) -> int:
                 )
             updated += 1
 
+        # A queued message may survive the deployment that retires the old key.
+        if await conn.run_sync(lambda sync: inspect(sync).has_table("poll_inbox")):
+            pending = await conn.execute(text("SELECT provider, event_id, payload FROM poll_inbox"))
+            count = 0
+            for provider, event_id, payload in pending:
+                if is_encrypted(payload) and (not rotate or not needs_rotation(payload)):
+                    continue
+                count += 1
+                if not dry_run:
+                    await conn.execute(
+                        text(
+                            "UPDATE poll_inbox SET payload=:new WHERE provider=:provider AND event_id=:event_id AND payload=:old"
+                        ),
+                        {"new": rotate_secret(payload), "provider": provider, "event_id": event_id, "old": payload},
+                    )
+            print(f"Pending messages to re-key: {count}")
         print(f"Done. Rows scanned: {len(rows)}, updated: {updated}, dry_run: {dry_run}")
         return 0
 

@@ -76,15 +76,15 @@ class SlackAdapter(BaseChatAdapter):
         # 2. Start Socket Mode loop
         self._ws_task = asyncio.create_task(self._socket_mode_loop(), name="slack-socket-mode")
 
-    async def stop(self) -> None:
-        """Stop adapter and close HTTP client."""
+    async def stop_receiving(self) -> None:
         self._running = False
-        if self._ws_task:
-            self._ws_task.cancel()
-            try:
-                await self._ws_task
-            except asyncio.CancelledError:
-                pass
+        tasks = [task for task in (self._ws_task,) if task is not None and not task.done()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def stop(self) -> None:
+        await self.stop_receiving()
         await self._http_client.aclose()
         self._ws_connected = False
         logger.info("slack_adapter_stopped")

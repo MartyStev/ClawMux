@@ -16,7 +16,6 @@ import structlog
 
 from src.services.chat_adapter import BaseChatAdapter, ChannelEvent
 from src.services.poll_cursor import PollCursorStore
-from src.utils.tasks import fire_and_forget
 
 logger = structlog.get_logger(__name__)
 
@@ -39,6 +38,7 @@ class VkTeamsAdapter(BaseChatAdapter):
         self._listen_task: asyncio.Task | None = None
         self._last_event_id = 0
         self._cursor_store = cursor_store
+        self._worker: asyncio.Task | None = None
         self._bot_user_id = ""
         self._on_message: Callable[[ChannelEvent], Awaitable[None]] | None = None
 
@@ -82,20 +82,21 @@ class VkTeamsAdapter(BaseChatAdapter):
             logger.error("vk_teams_login_failed", error=str(e))
             raise
 
+        self._worker = asyncio.create_task(self._cursor_store.worker(on_message), name=f"{self.name}-inbox")
         self._listen_task = asyncio.create_task(
             self._poll_loop(),
             name="vk-teams-polling",
         )
 
-    async def stop(self) -> None:
-        """Stop adapter and cleanup resources."""
+    async def stop_receiving(self) -> None:
         self._running = False
-        if self._listen_task:
-            self._listen_task.cancel()
-            try:
-                await self._listen_task
-            except asyncio.CancelledError:
-                pass
+        tasks = [task for task in (self._listen_task, self._worker) if task is not None and not task.done()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def stop(self) -> None:
+        await self.stop_receiving()
         await self._http_client.aclose()
         logger.info("vk_teams_stopped")
 
@@ -120,17 +121,18 @@ class VkTeamsAdapter(BaseChatAdapter):
 
                 data = resp.json()
                 events = data.get("events", [])
-                advanced = False
-                for ev in events:
-                    # eventId may arrive out of order — the cursor must never
-                    # move backwards, or the provider replays old events.
-                    ev_id = int(ev.get("eventId", self._last_event_id))
-                    if ev_id > self._last_event_id:
-                        self._last_event_id = ev_id
-                        advanced = True
-                    await self._handle_event(ev)
-                if advanced and self._cursor_store is not None:
-                    await self._cursor_store.save(self._last_event_id)
+                if events and self._cursor_store is not None:
+                    cursor = self._last_event_id
+                    pending = []
+                    for item in events:
+                        event_id = int(item.get("eventId", 0))
+                        cursor = max(cursor, event_id)
+                        parsed = self._parse_event(item)
+                        if parsed is not None:
+                            pending.append((event_id, parsed))
+                    if cursor > self._last_event_id:
+                        await self._cursor_store.accept(cursor, pending)
+                        self._last_event_id = cursor
 
             except asyncio.CancelledError:
                 break
@@ -138,13 +140,13 @@ class VkTeamsAdapter(BaseChatAdapter):
                 logger.error("vk_teams_poll_exception", error=str(e))
                 await asyncio.sleep(3)
 
-    async def _handle_event(self, event_data: dict[str, Any]) -> None:
+    def _parse_event(self, event_data: dict) -> ChannelEvent | None:
         """Process a single event from VK Teams."""
         ev_type = event_data.get("type")
         payload = event_data.get("payload", {})
 
         if ev_type != "newMessage":
-            return
+            return None
 
         sender = payload.get("from", {})
         sender_id = str(sender.get("userId") or "")
@@ -155,7 +157,7 @@ class VkTeamsAdapter(BaseChatAdapter):
 
         # Ignore bot's own messages
         if sender_id and sender_id == self._bot_user_id:
-            return
+            return None
 
         # Check for files / parts
         parts = payload.get("parts", [])
@@ -177,8 +179,7 @@ class VkTeamsAdapter(BaseChatAdapter):
             root_id=root_id,
         )
 
-        if self._on_message:
-            fire_and_forget(self._on_message(channel_event), name="vk-teams-on-message")
+        return channel_event
 
     async def send_reply(self, channel_id: str, message: str, root_id: str = "") -> str:
         """Send a reply to a VK Teams chat."""

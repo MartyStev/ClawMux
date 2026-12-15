@@ -359,7 +359,7 @@ class MattermostClient(BaseChatAdapter):
         except Exception:
             return False
 
-    async def stop(self) -> None:
+    async def stop_receiving(self) -> None:
         """Stop listening and disconnect."""
         self._running = False
         if self._ws is not None:
@@ -367,6 +367,9 @@ class MattermostClient(BaseChatAdapter):
                 await self._ws.close()
             except Exception:
                 pass
+
+    async def stop(self) -> None:
+        await self.stop_receiving()
         if hasattr(self, "_http_client"):
             await self._http_client.aclose()
         logger.info("mattermost_stopped")

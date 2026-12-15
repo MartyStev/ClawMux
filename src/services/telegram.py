@@ -17,7 +17,6 @@ import structlog
 
 from src.services.chat_adapter import BaseChatAdapter, ChannelEvent
 from src.services.poll_cursor import PollCursorStore
-from src.utils.tasks import fire_and_forget
 
 logger = structlog.get_logger(__name__)
 
@@ -40,6 +39,7 @@ class TelegramAdapter(BaseChatAdapter):
         self._listen_task: asyncio.Task | None = None
         self._last_update_id = 0
         self._cursor_store = cursor_store
+        self._worker: asyncio.Task | None = None
         self._bot_id = ""
         self._on_message: Callable[[ChannelEvent], Awaitable[None]] | None = None
 
@@ -96,6 +96,7 @@ class TelegramAdapter(BaseChatAdapter):
             logger.error("telegram_login_failed", error=self._redact(str(e)))
             raise
 
+        self._worker = asyncio.create_task(self._cursor_store.worker(on_message), name=f"{self.name}-inbox")
         self._listen_task = asyncio.create_task(
             self._poll_loop(),
             name="telegram-polling",
@@ -126,11 +127,18 @@ class TelegramAdapter(BaseChatAdapter):
                     continue
 
                 updates = data.get("result", [])
-                for update in updates:
-                    self._last_update_id = max(self._last_update_id, update.get("update_id", 0))
-                    await self._handle_update(update)
                 if updates and self._cursor_store is not None:
-                    await self._cursor_store.save(self._last_update_id)
+                    cursor = self._last_update_id
+                    pending = []
+                    for item in updates:
+                        event_id = int(item.get("update_id", 0))
+                        cursor = max(cursor, event_id)
+                        parsed = self._parse_event(item)
+                        if parsed is not None:
+                            pending.append((event_id, parsed))
+                    if cursor > self._last_update_id:
+                        await self._cursor_store.accept(cursor, pending)
+                        self._last_update_id = cursor
 
             except asyncio.CancelledError:
                 break
@@ -140,11 +148,11 @@ class TelegramAdapter(BaseChatAdapter):
                 logger.error("telegram_poll_exception", error=self._redact(str(e)))
                 await asyncio.sleep(5)
 
-    async def _handle_update(self, update: dict) -> None:
+    def _parse_event(self, update: dict) -> ChannelEvent | None:
         """Parse incoming Telegram update and dispatch ChannelEvent."""
         message = update.get("message") or update.get("channel_post")
         if not message:
-            return
+            return None
 
         from_user = message.get("from", {})
         chat = message.get("chat", {})
@@ -172,7 +180,7 @@ class TelegramAdapter(BaseChatAdapter):
             file_ids.append(message["photo"][-1]["file_id"])
 
         if not text and not file_ids:
-            return
+            return None
 
         event = ChannelEvent(
             provider="telegram",
@@ -184,15 +192,7 @@ class TelegramAdapter(BaseChatAdapter):
             root_id=root_id,
         )
 
-        if self._on_message:
-
-            async def _dispatch():
-                try:
-                    await self._on_message(event)
-                except Exception as ex:
-                    logger.error("telegram_on_message_error", error=self._redact(str(ex)))
-
-            fire_and_forget(_dispatch(), name="telegram-on-message")
+        return event
 
     async def send_reply(self, channel_id: str, message: str, root_id: str = "") -> str:
         """Send message to a chat or topic."""
@@ -296,14 +296,14 @@ class TelegramAdapter(BaseChatAdapter):
         """In Telegram, direct message chat ID is identical to the user's telegram user_id."""
         return str(user_id)
 
-    async def stop(self) -> None:
-        """Stop long-polling and close HTTP client."""
+    async def stop_receiving(self) -> None:
         self._running = False
-        if self._listen_task and not self._listen_task.done():
-            self._listen_task.cancel()
-            try:
-                await self._listen_task
-            except asyncio.CancelledError:
-                pass
+        tasks = [task for task in (self._listen_task, self._worker) if task is not None and not task.done()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def stop(self) -> None:
+        await self.stop_receiving()
         await self._http_client.aclose()
         logger.info("telegram_stopped")
