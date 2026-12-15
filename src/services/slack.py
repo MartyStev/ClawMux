@@ -215,8 +215,10 @@ class SlackAdapter(BaseChatAdapter):
         try:
             resp = await self._http_client.post(f"{self._api_url}/chat.update", json=body)
             resp.raise_for_status()
-        except Exception as e:
-            logger.debug("slack_update_reply_error", error=str(e), post_id=post_id)
+            if not resp.json().get("ok"):
+                raise RuntimeError("Edit rejected")
+        except Exception:
+            raise RuntimeError("slack message edit failed") from None
 
     async def send_typing(self, channel_id: str, parent_id: str = "") -> None:
         """Slack Bot API does not provide a REST typing indicator; handled as no-op."""
@@ -229,12 +231,9 @@ class SlackAdapter(BaseChatAdapter):
         file_ids_or_paths: list[str],
         root_id: str = "",
     ) -> str:
-        """Send message with files or download links to Slack."""
-        text = message
         if file_ids_or_paths:
-            file_notes = "\n".join([f"📎 Attachment: {p}" for p in file_ids_or_paths])
-            text = f"{text}\n\n{file_notes}" if text else file_notes
-        return await self.send_reply(channel_id=channel_id, message=text, root_id=root_id)
+            message = (message + "\n⚠️ File uploads are not supported in this chat.").strip()
+        return await self.send_reply(channel_id=channel_id, message=message, root_id=root_id)
 
     async def get_or_create_dm_channel(self, user_id: str) -> str:
         """Open or get a direct message conversation with a user."""

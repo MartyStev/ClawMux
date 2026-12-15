@@ -279,7 +279,7 @@ class MattermostClient(BaseChatAdapter):
         self,
         channel_id: str,
         message: str,
-        file_ids: list[str],
+        file_ids_or_paths: list[str],
         root_id: str = "",
     ) -> str:
         """
@@ -289,9 +289,10 @@ class MattermostClient(BaseChatAdapter):
         Args:
             channel_id: Target channel.
             message:    Text body of the post.
-            file_ids:   List of Mattermost file_ids to attach.
+            file_ids_or_paths:   List of Mattermost file_ids to attach.
             root_id:    If set, creates a threaded reply.
         """
+        file_ids = file_ids_or_paths
         try:
             post_body: dict = {
                 "channel_id": channel_id,
@@ -331,8 +332,8 @@ class MattermostClient(BaseChatAdapter):
             post_body = {"id": post_id, "message": message}
             resp = await self._http_client.put(f"/posts/{post_id}", json=post_body)
             resp.raise_for_status()
-        except httpx.HTTPError as e:
-            logger.warning("mattermost_update_error", post_id=post_id, error=str(e))
+        except Exception:
+            raise RuntimeError("mattermost message edit failed") from None
 
     async def get_or_create_dm_channel(self, user_id: str) -> str:
         """Create or get a Direct Message channel with the user."""

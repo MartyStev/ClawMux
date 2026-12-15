@@ -11,11 +11,15 @@ import asyncio
 import os
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import quote
 
+import aiofiles
 import httpx
 import structlog
 
+from src.core.config import settings
 from src.services.chat_adapter import BaseChatAdapter, ChannelEvent
+from src.services.file_manager import DownloadedFile, save_streamed_file
 from src.services.poll_cursor import PollCursorStore
 
 logger = structlog.get_logger(__name__)
@@ -33,6 +37,7 @@ class TelegramAdapter(BaseChatAdapter):
         cursor_store: PollCursorStore | None = None,
     ) -> None:
         self._token = bot_token
+        self._file_url = f"{base_url.rstrip('/')}/file/bot{bot_token}"
         self._api_url = f"{base_url.rstrip('/')}/bot{bot_token}"
         self._http_client = httpx.AsyncClient(timeout=35.0)
         self._running = False
@@ -194,6 +199,29 @@ class TelegramAdapter(BaseChatAdapter):
 
         return event
 
+    async def download_file_ids(self, file_ids: list[str], uuid: str) -> list[DownloadedFile]:
+        results = []
+        for file_id in file_ids:
+            try:
+                response = await self._http_client.get(f"{self._api_url}/getFile", params={"file_id": file_id})
+                self._check(response)
+                info = response.json().get("result") or {}
+                path = info.get("file_path", "")
+                if not path or any(part in ("", ".", "..") for part in path.split("/")):
+                    continue
+                downloaded = await save_streamed_file(
+                    self._http_client,
+                    f"{self._file_url}/{quote(path)}",
+                    os.path.basename(path),
+                    uuid,
+                    expected_size=int(info.get("file_size") or 0),
+                )
+                if downloaded:
+                    results.append(downloaded)
+            except (httpx.HTTPError, OSError, ValueError):
+                logger.warning("telegram_download_failed")
+        return results
+
     async def send_reply(self, channel_id: str, message: str, root_id: str = "") -> str:
         """Send message to a chat or topic."""
         body: dict[str, Any] = {
@@ -227,11 +255,13 @@ class TelegramAdapter(BaseChatAdapter):
         }
         try:
             resp = await self._http_client.post(f"{self._api_url}/editMessageText", json=body)
-            # 400 with "message is not modified" is normal in Telegram streaming
-            if resp.status_code not in (200, 400):
-                resp.raise_for_status()
+            if resp.status_code == 400 and "message is not modified" in resp.json().get("description", "").lower():
+                return
+            self._check(resp)
+            if not resp.json().get("ok"):
+                raise httpx.HTTPError("Telegram rejected the edit")
         except httpx.HTTPError as e:
-            logger.warning("telegram_update_reply_warning", post_id=post_id, error=self._redact(str(e)))
+            raise httpx.HTTPError(self._redact(str(e))) from None
 
     async def send_typing(self, channel_id: str, parent_id: str = "") -> None:
         """Send chat action typing indicator."""
@@ -257,38 +287,38 @@ class TelegramAdapter(BaseChatAdapter):
         """Send document files with caption to Telegram chat."""
         last_id = ""
         for item in file_ids_or_paths:
-            if os.path.isfile(item):
-                filename = os.path.basename(item)
-                with open(item, "rb") as fh:
-                    content = fh.read()
-                files = {"document": (filename, content)}
-                data: dict[str, Any] = {"chat_id": channel_id, "caption": message}
-                if root_id and root_id.isdigit():
-                    data["message_thread_id"] = int(root_id)
-                resp = await self._http_client.post(
-                    f"{self._api_url}/sendDocument",
-                    data=data,
-                    files=files,
-                )
+            body: dict[str, Any] = {"chat_id": channel_id, "caption": message}
+            if root_id and root_id.isdigit():
+                body["message_thread_id"] = int(root_id)
+            try:
+                if os.path.isabs(item) or os.path.isfile(item):
+                    limit = settings.attachment_max_size_mb * 1024 * 1024
+                    try:
+                        async with aiofiles.open(item, "rb") as fh:
+                            content = await fh.read(limit + 1)
+                        if len(content) > limit:
+                            raise OSError("file too large")
+                    except OSError:
+                        last_id = await self.send_reply(
+                            channel_id, (message + "\n⚠️ Attachment unavailable or too large.").strip(), root_id
+                        )
+                        message = ""
+                        continue
+                    resp = await self._http_client.post(
+                        f"{self._api_url}/sendDocument",
+                        data=body,
+                        files={"document": (os.path.basename(item), content)},
+                    )
+                else:
+                    body["document"] = item
+                    resp = await self._http_client.post(f"{self._api_url}/sendDocument", json=body)
                 self._check(resp)
-                res = resp.json()
-                last_id = str(res.get("result", {}).get("message_id", ""))
-                # Only put caption on first document
-                message = ""
-            else:
-                # If file_id, send via existing sendDocument file_id
-                body: dict[str, Any] = {
-                    "chat_id": channel_id,
-                    "document": item,
-                    "caption": message,
-                }
-                if root_id and root_id.isdigit():
-                    body["message_thread_id"] = int(root_id)
-                resp = await self._http_client.post(f"{self._api_url}/sendDocument", json=body)
-                self._check(resp)
-                res = resp.json()
-                last_id = str(res.get("result", {}).get("message_id", ""))
-                message = ""
+            except httpx.HTTPError as e:
+                raise httpx.HTTPError(self._redact(str(e))) from None
+            last_id = str(resp.json().get("result", {}).get("message_id", ""))
+            if not last_id:
+                raise RuntimeError("Telegram did not confirm the document")
+            message = ""
 
         return last_id
 

@@ -222,8 +222,10 @@ class VkTeamsAdapter(BaseChatAdapter):
                 params=params,
             )
             resp.raise_for_status()
-        except Exception as e:
-            logger.debug("vk_teams_update_error", error=str(e), post_id=post_id)
+            if not resp.json().get("ok"):
+                raise RuntimeError("Edit rejected")
+        except Exception:
+            raise RuntimeError("vk_teams message edit failed") from None
 
     async def send_typing(self, channel_id: str, parent_id: str = "") -> None:
         """Send typing action to VK Teams chat."""
@@ -247,12 +249,9 @@ class VkTeamsAdapter(BaseChatAdapter):
         file_ids_or_paths: list[str],
         root_id: str = "",
     ) -> str:
-        """Send post with file attachments to VK Teams."""
-        text = message
         if file_ids_or_paths:
-            file_notes = "\n".join([f"📎 Attachment: {p}" for p in file_ids_or_paths])
-            text = f"{text}\n\n{file_notes}" if text else file_notes
-        return await self.send_reply(channel_id=channel_id, message=text, root_id=root_id)
+            message = (message + "\n⚠️ File uploads are not supported in this chat.").strip()
+        return await self.send_reply(channel_id=channel_id, message=message, root_id=root_id)
 
     async def get_or_create_dm_channel(self, user_id: str) -> str:
         """In VK Teams, the user's userId is their direct chatId."""

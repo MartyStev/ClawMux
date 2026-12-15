@@ -59,6 +59,12 @@ def extract_uuid_from_instance_url(instance_url: str) -> str | None:
     return m.group(0) if m else None
 
 
+def workspace_uuid(instance_uuid: str, instance_url: str) -> str | None:
+    if instance_uuid:
+        return instance_uuid if _UUID_RE.fullmatch(instance_uuid) else None
+    return extract_uuid_from_instance_url(instance_url)
+
+
 def container_path_to_host(container_path: str, uuid: str) -> str:
     """
     Convert an absolute path inside the OpenClaw container to the
@@ -195,7 +201,7 @@ async def save_streamed_file(
         return None
     except httpx.HTTPError as e:
         await asyncio.to_thread(_unlink_quietly, host_path)
-        log.warning("attachment_stream_download_error", url=url[:120], filename=name, error=str(e))
+        log.warning("attachment_stream_download_error", filename=name, error_type=type(e).__name__)
         return None
 
     container_path = f"{settings.container_workspace_root}/downloads/{name}"

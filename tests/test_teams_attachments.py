@@ -444,7 +444,7 @@ def test_route_a_teams_without_file_manager_still_downloads(workspace):
     # Teams-only deployment: self.file_manager must be None, adapter path works.
     adapter = AsyncMock()
     adapter.name = "teams"
-    adapter.send_reply.return_value = ""
+    adapter.send_reply.return_value = "post-1"
     adapter.download_attachments = AsyncMock(return_value=[])
     router, _mapping, _ws = _teams_router(adapter)
     assert router.file_manager is None

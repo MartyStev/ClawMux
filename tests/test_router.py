@@ -45,7 +45,7 @@ def test_trigger_message_sends_to_ws_manager():
         on_stream=None,
         reply_channel="channel-123",
     )
-    mattermost.send_reply.assert_called_once_with("channel-123", "response text")
+    mattermost.send_reply.assert_called_once_with("channel-123", "response text", root_id="")
 
 
 def test_handle_event_routes_message():

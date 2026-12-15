@@ -28,7 +28,7 @@ from src.services.file_manager import (
     FileManager,
     build_attachment_context,
     container_path_to_host,
-    extract_uuid_from_instance_url,
+    workspace_uuid,
 )
 from src.services.mapping import (
     DEFAULT_PROVIDER,
@@ -73,23 +73,20 @@ class StreamUpdater:
         self.channel_id = channel_id
         self.interval = interval
         self._last_update = 0.0
-        self._last_text = ""
+        self._finished = False
         self._lock = asyncio.Lock()
 
     async def on_stream(self, text: str) -> None:
-        if not self.post_id or not text.strip():
+        if self._finished or not self.post_id or not text.strip():
             return
         now = time.monotonic()
         if now - self._last_update < self.interval:
-            self._last_text = text
             return
 
         async with self._lock:
-            if now - self._last_update < self.interval:
-                self._last_text = text
+            if self._finished or now - self._last_update < self.interval:
                 return
             self._last_update = now
-            self._last_text = text
             try:
                 if self.channel_id:
                     await self.adapter.update_reply(self.post_id, text, channel_id=self.channel_id)
@@ -97,6 +94,12 @@ class StreamUpdater:
                     await self.adapter.update_reply(self.post_id, text)
             except Exception:
                 pass
+
+    async def finish(self) -> None:
+        # Wait for the last in-flight edit and suppress queued partials.
+        self._finished = True
+        async with self._lock:
+            pass
 
 
 class Router:
@@ -229,6 +232,8 @@ class Router:
         log = log.bind(instance_url=info.instance_url)
 
         message_text = await self._with_attachments(event, adapter, info, log)
+        if not message_text.strip() and (event.file_ids or event.attachments):
+            return
 
         placeholder_id = ""
         try:
@@ -259,8 +264,14 @@ class Router:
                 reply_channel=event.channel_id,
             )
 
-            if response:
+            if streamer:
+                await streamer.finish()
+            if response or media_paths:
                 files = await self._outbound_files(event, info, media_paths)
+                if len(files) < len(media_paths):
+                    response = (response + "\n⚠️ Some attachments are unavailable.").strip()
+                if not response.strip():
+                    response = "📎 File attached."
                 answered = True  # from here on the placeholder may already hold the answer
                 await self._deliver_response(adapter, event, root_id, placeholder_id, response, files, log)
                 messages_total.labels(status="success").inc()
@@ -272,6 +283,8 @@ class Router:
                 )
 
         except Exception as e:
+            if streamer:
+                await streamer.finish()
             log.error("routing_error", error=str(e))
             messages_total.labels(status="error").inc()
             ws_errors_total.labels(error_type="routing_error").inc()
@@ -304,7 +317,8 @@ class Router:
                 return
             except Exception as e:
                 logger.warning("placeholder_edit_failed", error=str(e), channel_id=event.channel_id)
-        await adapter.send_reply(event.channel_id, text, root_id=root_id)
+        if await adapter.send_reply(event.channel_id, text, root_id=root_id) == "":
+            raise RuntimeError("Provider did not confirm delivery")
 
     async def _resolve_instance(
         self, event: ChannelEvent, adapter: Any, identity_key: str, root_id: str, log: Any
@@ -370,19 +384,27 @@ class Router:
         downloaded: list = []
         adapter_download = getattr(adapter, "download_attachments", None)
         if event.file_ids or event.attachments:
-            uuid = extract_uuid_from_instance_url(info.instance_url)
+            uuid = workspace_uuid(info.instance_uuid, info.instance_url)
             if uuid:
                 try:
                     if event.attachments and callable(adapter_download):
                         # Provider-native attachments (e.g. Teams downloadUrl)
                         downloaded = await adapter_download(event.attachments, event.channel_id, uuid)
-                    elif event.file_ids and self.file_manager:
+                    elif event.provider == "telegram" and event.file_ids:
+                        downloaded = await adapter.download_file_ids(event.file_ids, uuid)
+                    elif event.provider == "mattermost" and event.file_ids and self.file_manager:
                         # Mattermost file ids fetched via the MM API client
                         downloaded = await self.file_manager.download_attachments(event.file_ids, uuid)
                 except (OSError, httpx.HTTPError) as e:
                     log.warning("attachment_download_failed", error=str(e))
             else:
                 log.warning("attachment_uuid_not_found", instance_url=info.instance_url)
+        if len(downloaded) < len(event.attachments or event.file_ids):
+            await adapter.send_reply(
+                event.channel_id,
+                "⚠️ Some attachments could not be downloaded or are unsupported in this chat.",
+                root_id=event.root_id,
+            )
         if downloaded:
             attachment_context = build_attachment_context(downloaded)
             if attachment_context:
@@ -395,7 +417,7 @@ class Router:
         """Route B: map agent-produced container paths to files the adapter can send (ids or host paths)."""
         if not media_paths:
             return []
-        uuid = extract_uuid_from_instance_url(info.instance_url)
+        uuid = workspace_uuid(info.instance_uuid, info.instance_url)
         if not uuid:
             return []
         files: list[str] = []
@@ -403,7 +425,9 @@ class Router:
             host_path = container_path_to_host(container_path, uuid)
             if not host_path:
                 continue
-            if event.provider == "mattermost" and self.file_manager:
+            if event.provider == "mattermost":
+                if self.file_manager is None:
+                    continue
                 file_id = await self.file_manager.upload_to_mattermost(host_path, event.channel_id)
                 if file_id:
                     files.append(file_id)
@@ -422,22 +446,18 @@ class Router:
         log: Any,
     ) -> None:
         """Replace the placeholder with the answer (or post it), attaching files when there are any."""
+        if placeholder_id or not files:
+            await self._finish_placeholder(adapter, event, root_id, placeholder_id, response)
         if files:
-            if placeholder_id:
-                await self._edit_reply(adapter, event, placeholder_id, response)
-            await adapter.send_post_with_files(
+            posted = await adapter.send_post_with_files(
                 channel_id=event.channel_id,
                 message="" if placeholder_id else response,
                 file_ids_or_paths=files,
                 root_id=root_id,
             )
-            log.info("response_delivered_with_files", response_len=len(response), file_ids=files)
-        else:
-            if placeholder_id:
-                await self._edit_reply(adapter, event, placeholder_id, response)
-            else:
-                await adapter.send_reply(event.channel_id, response, root_id=root_id)
-            log.info("response_delivered", response_len=len(response))
+            if posted == "":
+                raise RuntimeError("Provider did not confirm file delivery")
+        log.info("response_delivered", response_len=len(response), file_count=len(files))
 
     async def _remember_channel(self, identity_key: str, provider: str, provider_user_id: str, channel_id: str) -> None:
         """The conditional upsert is atomic even when another replica changed the channel."""
@@ -512,33 +532,28 @@ class Router:
                 on_stream=streamer.on_stream if streamer else None,
             )
 
-            if response:
-                if placeholder_id:
-                    await adapter.update_reply(placeholder_id, response, channel_id=event.channel_id)
-                else:
-                    await adapter.send_reply(event.channel_id, response, root_id=root_id)
-                log.info("dify_fallback_delivered", response_len=len(response))
-                messages_total.labels(status="dify_fallback").inc()
-            else:
-                log.warning("dify_fallback_empty_response")
-                err_text = "❌ Unable to get a response. Please try again later."
-                if placeholder_id:
-                    await adapter.update_reply(placeholder_id, err_text, channel_id=event.channel_id)
-                else:
-                    await adapter.send_reply(event.channel_id, err_text, root_id=root_id)
-                messages_total.labels(status="dify_fallback_empty").inc()
-
+            if streamer:
+                await streamer.finish()
+            await self._finish_placeholder(
+                adapter,
+                event,
+                root_id,
+                placeholder_id,
+                response or "❌ Unable to get a response. Please try again later.",
+            )
+            messages_total.labels(status="dify_fallback" if response else "dify_fallback_empty").inc()
         except Exception as e:
+            if streamer:
+                await streamer.finish()
             log.error("dify_fallback_error", error=str(e))
             messages_total.labels(status="dify_fallback_error").inc()
-            err_text = "❌ An error occurred while processing the request. Please try again later."
-            try:
-                if placeholder_id:
-                    await adapter.update_reply(placeholder_id, err_text, channel_id=event.channel_id)
-                else:
-                    await adapter.send_reply(event.channel_id, err_text, root_id=root_id)
-            except Exception:
-                pass
+            await self._finish_placeholder(
+                adapter,
+                event,
+                root_id,
+                placeholder_id,
+                "❌ An error occurred while processing the request. Please try again later.",
+            )
         finally:
             typing_task.cancel()
             request_duration.observe(time.monotonic() - _t_start)
@@ -614,10 +629,15 @@ class Router:
                 reply_channel=channel_id,
             )
 
-            if response:
-                if channel_id and adapter:
-                    await adapter.send_reply(channel_id, response)
-                log.info("trigger_response_delivered", response_len=len(response))
+            if response or media_paths:
+                if not channel_id or not adapter:
+                    log.warning("trigger_no_delivery_channel")
+                    return
+                event = ChannelEvent(user_id, channel_id, text, "", provider=provider)
+                files = await self._outbound_files(event, info, media_paths)
+                if len(files) < len(media_paths):
+                    response = (response + "\n⚠️ Some attachments are unavailable.").strip()
+                await self._deliver_response(adapter, event, "", "", response or "📎 File attached.", files, log)
             else:
                 log.warning("empty_response_from_openclaw_trigger")
 

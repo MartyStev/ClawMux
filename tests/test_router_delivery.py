@@ -127,3 +127,72 @@ def test_attachment_context_is_appended_or_replaces_empty_text(monkeypatch):
 
     assert text_a.startswith("see this") and "/c/r.pdf" in text_a
     assert text_b.startswith("User attached file(s) without text.") and "/c/r.pdf" in text_b
+
+
+@pytest.mark.anyio
+async def test_failed_telegram_edit_delivers_final_answer_as_message(monkeypatch):
+    import httpx
+
+    from src.services.chat_adapter import ProviderRegistry
+    from src.services.telegram import TelegramAdapter
+
+    sent = []
+
+    async def post(url, json):
+        if url.endswith("/editMessageText"):
+            return httpx.Response(
+                400, json={"description": "message to edit not found"}, request=httpx.Request("POST", url)
+            )
+        if url.endswith("/sendMessage"):
+            sent.append(json["text"])
+        return httpx.Response(200, json={"result": {"message_id": 1}}, request=httpx.Request("POST", url))
+
+    adapter = TelegramAdapter("test")
+    monkeypatch.setattr(adapter._http_client, "post", post)
+    registry = ProviderRegistry()
+    registry.register(adapter)
+    mapping = AsyncMock()
+    mapping.get_instance_by_identity.return_value = INFO
+    ws = MagicMock()
+    ws.get_cached_info.return_value = None
+    ws.send_message = AsyncMock(return_value=("final text", []))
+    try:
+        await Router(mapping, ws, providers=registry).handle_event(_event("telegram"))
+    finally:
+        await adapter.stop()
+    assert sent[-1] == "final text"
+
+
+@pytest.mark.anyio
+async def test_telegram_attachment_uses_telegram_and_mapped_uuid(tmp_path, monkeypatch):
+    import httpx
+
+    from src.services.chat_adapter import ProviderRegistry
+    from src.services.telegram import TelegramAdapter
+
+    monkeypatch.setattr(router_mod.settings, "workspace_base_path", str(tmp_path))
+    registry = ProviderRegistry()
+    adapter = TelegramAdapter("test", base_url="https://chat.invalid")
+    registry.register(adapter)
+    mapping = AsyncMock()
+    mapping.get_instance_by_identity.return_value = InstanceInfo("ws://gw/ws", INFO.credentials, UUID)
+    ws = MagicMock()
+    ws.get_cached_info.return_value = None
+    ws.send_message = AsyncMock(return_value=("done", []))
+    router = Router(mapping, ws, mattermost=AsyncMock(), providers=registry)
+
+    def serve(request):
+        if request.url.path.endswith("/getFile"):
+            return httpx.Response(200, json={"ok": True, "result": {"file_path": "documents/example.pdf"}})
+        if request.url.path == "/file/bottest/documents/example.pdf":
+            return httpx.Response(200, content=b"report")
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 1}})
+
+    await adapter._http_client.aclose()
+    adapter._http_client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+    try:
+        await router.handle_event(ChannelEvent("42", "room", "", "msg", provider="telegram", file_ids=["tg-123"]))
+    finally:
+        await adapter.stop()
+    assert (tmp_path / UUID / "workspace/downloads/example.pdf").read_bytes() == b"report"
+    assert "downloads/example.pdf" in ws.send_message.await_args.kwargs["message"]

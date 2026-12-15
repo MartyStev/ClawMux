@@ -7,12 +7,14 @@ import pytest
 import structlog
 from cachetools import TTLCache
 
+from src.api.teams import teams_webhook_messages
 from src.router import Router
 from src.services.chat_adapter import ChannelEvent, ProviderRegistry
 from src.services.dify_client import DifyClient
 from src.services.mapping import DeviceCredentials, InstanceInfo
 from src.services.openclaw_client import OpenClawClient
 from src.services.ws_manager import WSConnectionManager
+from src.utils.claw_aggregator import ClawAggregator, ClawMessage
 
 
 def instance(tag):
@@ -136,3 +138,29 @@ async def test_latest_channel_survives_two_replicas():
     for replica, channel in [(first, "X"), (second, "Y"), (first, "X")]:
         await replica._remember_channel("telegram:42", "telegram", "42", channel)
     assert mapping.remember_channel.await_args.args[-1] == "X"
+
+
+@pytest.mark.anyio
+async def test_teams_file_without_caption_is_dispatched():
+    req = MagicMock()
+    handler = req.app.state.router.handle_event = AsyncMock()
+    req.json = AsyncMock(
+        return_value={
+            "type": "message",
+            "from": {"id": "u"},
+            "conversation": {"id": "c"},
+            "serviceUrl": "https://smba.trafficmanager.net/emea/",
+            "attachments": [{"contentType": "reference", "name": "a.pdf", "contentUrl": "https://mock.invalid/a.pdf"}],
+        }
+    )
+    with patch("src.api.teams.verify_inbound_token"), patch("src.api.teams.is_allowed_service_url", return_value=True):
+        response = await teams_webhook_messages(req)
+        await asyncio.sleep(0)
+    assert response.status_code == 200
+    handler.assert_awaited_once()
+    assert handler.await_args.args[0].attachments
+
+
+def test_file_only_final_is_useful():
+    msg = ClawMessage("r", 1, "", "final", 0, ["/home/node/.openclaw/workspace/output/a.pdf"])
+    assert ClawAggregator()._select_best([msg]) is msg

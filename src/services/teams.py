@@ -425,8 +425,8 @@ class TeamsAdapter(BaseChatAdapter):
             }
             resp = await self._http_client.put(url, json=activity, headers=headers)
             resp.raise_for_status()
-        except Exception as e:
-            logger.debug("teams_update_reply_error", error=str(e), activity_id=post_id)
+        except Exception:
+            raise RuntimeError("teams message edit failed") from None
 
     async def send_typing(self, channel_id: str, parent_id: str = "") -> None:
         """Send a typing activity."""

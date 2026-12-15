@@ -71,7 +71,8 @@ async def teams_webhook_messages(request: Request) -> Response:
     reply_to_id = str(activity.get("replyToId") or "")
     service_url = str(activity.get("serviceUrl") or "")
 
-    if not user_id or not conversation_id or not text:
+    attachments = parse_incoming_attachments(activity)
+    if not user_id or not conversation_id or not (text or attachments):
         return Response(status_code=200)
 
     # ── Anti-SSRF: only trusted Bot Framework hosts may receive our Bearer token ──
@@ -99,7 +100,6 @@ async def teams_webhook_messages(request: Request) -> Response:
     )
 
     # Structured file attachments (downloadUrl / connector id), cards excluded.
-    attachments = parse_incoming_attachments(activity)
     file_ids = [str(a.get("id") or a.get("name") or i) for i, a in enumerate(attachments)]
 
     event = ChannelEvent(
