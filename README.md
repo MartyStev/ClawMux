@@ -17,7 +17,7 @@ It is designed as an isolation-first solution for organizations that need strict
 - external trigger API for OpenClaw workloads
 - real-time response streaming and typing indicators
 - file proxying between chat platforms and OpenClaw workspaces
-- health and readiness probes (`/health/live`, `/health/ready`) and Prometheus metrics
+- health and readiness probes (`/health`, `/health/ready`) and Prometheus metrics
 
 ## Supported Chat Platforms
 
@@ -69,7 +69,7 @@ ClawMux is built as a multi-user isolation solution with strong boundaries betwe
 - per-user instance routing to prevent cross-user access
 - all Mattermost traffic is routed through a single bot channel
 
-Today the runtime channel adapter is built for `mattermost`, but the patterns are provider-agnostic.
+Attachments are supported in Mattermost, Telegram and Microsoft Teams personal chats. Slack, Bitrix24 and VK Teams support text replies and report unavailable file uploads.
 
 ## Control-Plane API
 
@@ -291,8 +291,6 @@ python scripts/sync_workspace_templates.py --all --restart-containers
 
 ## Roadmap
 
-- support additional channel adapters beyond Mattermost
-- add automated instance provisioning
 - add UI/dashboard for mapping and health
 - improve production deployment docs and secret management
 - add integration tests for async routing and file proxy

@@ -33,7 +33,8 @@ OpenClaw instances (one per user mapping)
 - Ensures each external user is mapped to only one OpenClaw instance.
 - Instance lookups are cached per-process but version-checked against the
   `mapping_state` singleton row: every mutation bumps the global version in the
-  same transaction, so stale entries are reloaded in any replica immediately.
+  same transaction. Other replicas see the change within `MAPPING_VERSION_TTL_SEC`.
+  Live WebSocket sends also verify the assignment under the user send lock.
   `MAPPING_CACHE_TTL_SEC` only bounds staleness of direct external DB edits
   (also bustable via `POST /api/v1/mappings/reload`).
 - Persists the last known channel per identity (`remember_channel` / `get_channel`),
@@ -41,6 +42,8 @@ OpenClaw instances (one per user mapping)
 - Persists long-poll cursors per polling provider in `poll_cursor`
   (Telegram offset, VK Teams lastEventId), so a restart does not re-request
   the provider's buffered update backlog and re-deliver old messages.
+  The same transaction records pending events in `poll_inbox`. Workers claim
+  batches with expiring leases and delete processed messages.
 
 ### WSConnectionManager
 
@@ -49,15 +52,18 @@ OpenClaw instances (one per user mapping)
   (cleanup loop started via `await ws_manager.start()` in the app lifespan).
 - One `idempotencyKey` per logical send (reused on reconnect-retry) and
   per-user send serialization prevent duplicate message processing.
-- Streams inbound OpenClaw events back into Mattermost via the router.
+- Matches streaming and final events to the acknowledged run ID (the
+  idempotency key before acknowledgement) and verifies the session when supplied.
+  Late answers use the original channel. Notifications retain the provider.
 
 ### FileManager
 
 - Proxies attachments and media between chat platforms and OpenClaw instances.
-- Downloads files from Mattermost (via the bot API) and from Microsoft Teams
+- Downloads files from Mattermost and Telegram via their bot APIs and from Microsoft Teams
   (Bot Framework `downloadUrl` / connector attachment endpoints, with the
   serviceUrl host allowlist) into the user's `workspace/downloads/` folder on
-  the shared volume; uploads them to Mattermost when replies carry media.
+  the shared volume. Replies can include files in Mattermost and Telegram.
+  Slack, Bitrix24 and VK Teams display an unsupported-upload notice without local paths.
 - Teams outbound files use the file-consent flow: the bot posts a
   `FileConsentCard` per file, the user's acceptance (`fileConsent/invoke`)
   triggers a PUT of the bytes to the one-time OneDrive `uploadUrl`, and a
